@@ -1,5 +1,8 @@
 # Contributing to Moonraker
 
+**Please read Moonraker's [AI Policy] prior to submitting contributions
+containing AI generative code.**
+
 Prior to submitting a pull request prospective contributors must read this
 entire document.  Care should be taken to [format git commits](#git-commit-format)
 correctly.  This eases the review process and provides the reviewer with
@@ -60,7 +63,9 @@ Where:
 
 - `module`: is the name of the Python module you are changing or parent
   folder if not applicable
-- `Your Name`: Your real first and last name
+- `Your Name`: The name you are referred to in common day to day use.  This
+  is generally your legal first and last name.  This field should not contain
+  a pseudonym.
 - `<your email address>`: A real, reachable email address
 
 For example, the git log of a new `power.py` device implementation might look
@@ -79,8 +84,9 @@ Signed-off-by: Eric Callahan <arksine.code@gmail.com>
 
 By signing off on commits, you acknowledge that you agree to the
 [developer certificate of origin](https://developercertificate.org/)
-shown below.  As mentioned above, your signature must contain your
-real name and a current email address.
+shown below.  In addition, your signature confirms that the commit
+complies with Moonraker's [AI Policy].  As mentioned above, your signature
+must contain your name and a current email address.
 
 ```text
 Developer Certificate of Origin
@@ -143,3 +149,5 @@ possible, such as long hyperlinks or example return values.
 
 Avoid peeking into the member variables of another class.  Use getters or
 properties to access object state.
+
+[AI Policy]: https://github.com/Arksine/moonraker/blob/master/AI_POLICY.md
