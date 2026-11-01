@@ -6,8 +6,8 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 from __future__ import annotations
-import json
 import argparse
+import pathlib
 import re
 import os
 import sys
@@ -32,11 +32,34 @@ from typing import (
     List,
     Tuple,
     Type,
+    Union
 )
+
 if TYPE_CHECKING:
-    pass
+    def json_load(data: Union[str, bytes, bytearray]) -> Any: ...  # noqa: E704
+    def json_dump(obj: Any) -> bytes: ...  # type: ignore # noqa: E704
+    def json_dump_str(obj: Any) -> str: ...  # type: ignore # noqa: E704
+
+try:
+    import msgspec
+    encoder = msgspec.json.Encoder()
+    decoder = msgspec.json.Decoder()
+    json_dump = encoder.encode  # type: ignore # noqa: F811
+    json_load = decoder.decode  # type: ignore # noqa: F811
+    def json_dump_str(obj: Any) -> str:
+        return json_dump(obj).decode("utf-8")
+except ImportError:
+    import json
+    json_load = json.loads  # type: ignore
+    def json_dump(obj: Any) -> bytes:
+        return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    def json_dump_str(obj: Any) -> str:
+        return json.dumps(obj, separators=(",", ":"))
 
 READ_SIZE = 1024 * 1024  # 1 MiB
+MAX_FIELD_CONTAINER_LENGTH = 100
+MAX_FIELD_STRING_SIZE = 10 * 1024 # 10 KiB
+MAX_METADATA_SIZE = 5 * 1024 * 1024 # 5 MiB
 UFP_MODEL_PATH = "/3D/model.gcode"
 UFP_THUMB_PATH = "/Metadata/thumbnail.png"
 SUPPORTED_THUMB_FORMATS = ("png", "jpg", "qoi")
@@ -47,16 +70,26 @@ FMT_CONV_MAP = {
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 logger = logging.getLogger("metadata")
 
+class ParserValidationError(Exception):
+    pass
+
 # Regex helpers.  These methods take patterns with placeholders
 # to insert the correct regex capture group for floats, ints,
 # and strings:
 #  Float: (%F) = (\d*\.?\d+)
 #  Integer: (%D) = (\d+)
 #  String: (%S) = (.+)
-def regex_find_floats(pattern: str, data: str) -> List[float]:
+def regex_find_floats(
+    pattern: str, data: str, max_count: int | None = MAX_FIELD_CONTAINER_LENGTH
+) -> List[float]:
     pattern = pattern.replace(r"(%F)", r"([0-9]*\.?[0-9]+)")
     matches = re.findall(pattern, data)
     if matches:
+        if max_count is not None and len(matches) > max_count:
+            raise ParserValidationError(
+                f"Parsed value contains too many elements. "
+                f"Detected Count: {len(matches)}, Max Allowed: {max_count}"
+            )
         # return the maximum height value found
         try:
             return [float(h) for h in matches]
@@ -64,10 +97,17 @@ def regex_find_floats(pattern: str, data: str) -> List[float]:
             pass
     return []
 
-def regex_find_ints(pattern: str, data: str) -> List[int]:
+def regex_find_ints(
+    pattern: str, data: str, max_count: int | None = MAX_FIELD_CONTAINER_LENGTH
+) -> List[int]:
     pattern = pattern.replace(r"(%D)", r"([0-9]+)")
     matches = re.findall(pattern, data)
     if matches:
+        if max_count is not None and len(matches) > max_count:
+            raise ParserValidationError(
+                f"Parsed value contains too many elements. "
+                f"Detected Count: {len(matches)}, Max Allowed: {max_count}"
+            )
         # return the maximum height value found
         try:
             return [int(h) for h in matches]
@@ -75,20 +115,37 @@ def regex_find_ints(pattern: str, data: str) -> List[int]:
             pass
     return []
 
-def regex_find_strings(pattern: str, separators: str, data: str) -> List[str]:
+def regex_find_strings(
+    pattern: str,
+    separators: str,
+    data: str,
+    max_count: int | None = MAX_FIELD_CONTAINER_LENGTH,
+    max_string_size: int | None = MAX_FIELD_STRING_SIZE
+) -> List[str]:
     pattern = pattern.replace(r"(%S)", r"(.*)")
     match = re.search(pattern, data)
     if match and match.group(1):
         separators = re.escape(separators)
         pattern = rf'\s*(")(?:\\"|[^"])*"\s*|[^{separators}]+'
         parsed_matches: List[str] = []
-        for m in re.finditer(pattern, match.group(1)):
+        for idx, m in enumerate(re.finditer(pattern, match.group(1))):
             (val, sep) = m.group(0, 1)
             val = val.strip()
             if sep:
                 val = val[1:-1].replace(rf'\{sep}', sep).strip()
             if val:
+                if max_string_size is not None and len(val) > max_string_size:
+                    raise ParserValidationError(
+                        f"Parsed array contains string longer than maximum allowed "
+                        f" length at index {idx}.  Detected length: {len(val)}, "
+                        f"Max Length: {max_string_size}"
+                    )
                 parsed_matches.append(val)
+        if max_count is not None and len(parsed_matches) > max_count:
+            raise ParserValidationError(
+                f"Parsed value contains too many elements. "
+                f"Detected Count: {len(parsed_matches)}, Max Allowed: {max_count}"
+            )
         return parsed_matches
     return []
 
@@ -114,20 +171,29 @@ def regex_find_int(pattern: str, data: str) -> Optional[int]:
             return None
     return val
 
-def regex_find_string(pattern: str, data: str) -> Optional[str]:
+def regex_find_string(
+    pattern: str, data: str, max_string_size: int | None = MAX_FIELD_STRING_SIZE
+) -> Optional[str]:
     pattern = pattern.replace(r"(%S)", r"(.*)")
     match = re.search(pattern, data)
     if match:
-        return match.group(1).strip('"')
+        val = match.group(1).strip('"')
+        if max_string_size is not None and len(val) > max_string_size:
+            raise ParserValidationError(
+                f"Parsed string longer than maximum allowed length. "
+                f"Detected length: {len(val)}, Max Length: {max_string_size}"
+            )
+        return val
     return None
 
 def regex_find_min_float(pattern: str, data: str) -> Optional[float]:
-    result = regex_find_floats(pattern, data)
+    result = regex_find_floats(pattern, data, None)
     return min(result) if result else None
 
 def regex_find_max_float(pattern: str, data: str) -> Optional[float]:
-    result = regex_find_floats(pattern, data)
+    result = regex_find_floats(pattern, data, None)
     return max(result) if result else None
+
 
 # Slicer parsing implementations
 class SlicerType(type):
@@ -229,15 +295,22 @@ class BaseSlicer(metaclass=SlicerType):
 
     def run_parsers(self) -> Dict[str, Any]:
         result: Dict[str, Any] = {}
+        errors: List[Dict[str, str]] = []
         for name in vars(BaseSlicer).keys():
             if name.startswith("parse_"):
                 func = getattr(self, name)
                 if not callable(func):
                     continue
-                val = func()
-                if val is not None:
-                    field = name[6:]
-                    result[field] = val
+                field = name[6:]
+                try:
+                    val = func()
+                except Exception as e:
+                    errors.append({"field": field, "message": str(e)})
+                    logger.info(f"Metadata Error [{field}]: {e}")
+                else:
+                    if val is not None:
+                        result[field] = val
+        result["parsing_errors"] = errors
         return result
 
     def check_gcode_processor(self, regex: str, location: str) -> Dict[str, Any] | None:
@@ -353,7 +426,7 @@ class BaseSlicer(metaclass=SlicerType):
                 logger.info(f"Unsupported thumbnail extension: {ext}")
                 continue
             lines = re.split(r"\r?\n", match.group(2).replace('; ', ''))
-            info = regex_find_ints(r"(%D)", lines[0])
+            info = regex_find_ints(r"(%D)", lines[0], None)
             data = "".join(lines[1:-1])
             if len(info) != 3:
                 logger.info(
@@ -507,11 +580,11 @@ class PrusaSlicer(BaseSlicer):
         return regex_find_max_float(r"G1\sZ(%F)\sF", self.footer_data)
 
     def parse_filament_total(self) -> Optional[float]:
-        line = regex_find_string(r'filament\sused\s\[mm\]\s=\s(%S)\n', self.config_data)
+        line = regex_find_string(
+            r'filament\sused\s\[mm\]\s=\s(%S)\n', self.config_data, None
+        )
         if line:
-            filament = regex_find_floats(
-                r"(%F)", line
-            )
+            filament = regex_find_floats(r"(%F)", line, None)
             if filament:
                 return sum(filament)
         return None
@@ -523,11 +596,11 @@ class PrusaSlicer(BaseSlicer):
         )
 
     def parse_filament_weights(self) -> Optional[List[float]]:
-        line = regex_find_string(r'filament\sused\s\[g\]\s=\s(%S)\n', self.config_data)
+        line = regex_find_string(
+            r'filament\sused\s\[g\]\s=\s(%S)\n', self.config_data, None
+        )
         if line:
-            weights = regex_find_floats(
-                r"(%F)", line
-            )
+            weights = regex_find_floats(r"(%F)", line)
             if weights:
                 return weights
         return None
@@ -537,7 +610,7 @@ class PrusaSlicer(BaseSlicer):
             r";\sfilament_type\s=\s(%S)", ",;", self.config_data
         )
         if len(result) > 1:
-            return json.dumps(result)
+            return json_dump_str(result)
         elif result:
             return result[0]
         return None
@@ -547,7 +620,7 @@ class PrusaSlicer(BaseSlicer):
             r";\sfilament_settings_id\s=\s(%S)", ",;", self.config_data
         )
         if len(result) > 1:
-            return json.dumps(result)
+            return json_dump_str(result)
         elif result:
             return result[0]
         return None
@@ -763,11 +836,9 @@ class Cura(BaseSlicer):
         return regex_find_float(r";MAXZ:(%F)", self.header_data)
 
     def parse_filament_total(self) -> Optional[float]:
-        line = regex_find_string(r';Filament\sused:\s(%S)\n', self.header_data)
+        line = regex_find_string(r';Filament\sused:\s(%S)\n', self.header_data, None)
         if line:
-            filament = regex_find_floats(
-                r"(%F)", line
-            )
+            filament = regex_find_floats(r"(%F)", line, None)
             if filament:
                 return sum(length * 1000 for length in filament)
         return None
@@ -779,11 +850,11 @@ class Cura(BaseSlicer):
         return None
 
     def parse_filament_weights(self) -> Optional[List[float]]:
-        line = regex_find_string(r';Filament\sweight\s=\s\[(%S)\]', self.header_data)
+        line = regex_find_string(
+            r';Filament\sweight\s=\s\[(%S)\]', self.header_data, None
+        )
         if line:
-            weights = regex_find_floats(
-                r"(%F)", line
-            )
+            weights = regex_find_floats(r"(%F)", line)
             if weights:
                 return weights
         return None
@@ -985,7 +1056,8 @@ class KISSlicer(BaseSlicer):
 
     def parse_filament_total(self) -> Optional[float]:
         filament = regex_find_floats(
-            r";\s+Ext #\d+\s+=\s+(%F)\s*mm", self.footer_data)
+            r";\s+Ext #\d+\s+=\s+(%F)\s*mm", self.footer_data, None
+        )
         if filament:
             return sum(filament)
         return None
@@ -1035,7 +1107,7 @@ class IdeaMaker(BaseSlicer):
 
     def parse_filament_total(self) -> Optional[float]:
         filament = regex_find_floats(
-            r";Material.\d\sUsed:\s+(%F)", self.footer_data
+            r";Material.\d\sUsed:\s+(%F)", self.footer_data, None
         )
         if filament:
             return sum(filament)
@@ -1056,11 +1128,14 @@ class IdeaMaker(BaseSlicer):
     def parse_filament_weight_total(self) -> Optional[float]:
         pi = 3.141592653589793
         length = regex_find_floats(
-            r";Material.\d\sUsed:\s+(%F)", self.footer_data)
+            r";Material.\d\sUsed:\s+(%F)", self.footer_data, None
+        )
         diameter = regex_find_floats(
-            r";Filament\sDiameter\s.\d:\s+(%F)", self.header_data)
+            r";Filament\sDiameter\s.\d:\s+(%F)", self.header_data, None
+        )
         density = regex_find_floats(
-            r";Filament\sDensity\s.\d:\s+(%F)", self.header_data)
+            r";Filament\sDensity\s.\d:\s+(%F)", self.header_data, None
+        )
         if len(length) == len(density) == len(diameter):
             # calc individual weight for each filament with m=pi/4*d²*l*rho
             weights = [(pi/4 * diameter[i]**2 * length[i] * density[i]/10**6)
@@ -1406,8 +1481,10 @@ def main(config: Dict[str, Any]) -> None:
         logger.info(traceback.format_exc())
         sys.exit(-1)
     fd = sys.stdout.fileno()
-    data = json.dumps(
-        {'file': filename, 'metadata': metadata}).encode()
+    data = json_dump({'file': filename, 'metadata': metadata})
+    if len(data) > MAX_METADATA_SIZE:
+        logger.info("Metadata exceeds maximum allowed size")
+        sys.exit(-1)
     while data:
         try:
             ret = os.write(fd, data)
@@ -1453,9 +1530,9 @@ if __name__ == "__main__":
         config["check_objects"] = args.check_objects
     else:
         # Config file takes priority over command line options
+        cfg_path = pathlib.Path(args.config)
         try:
-            with open(args.config, "r") as f:
-                config = (json.load(f))
+            config = json_load(cfg_path.read_bytes())
         except Exception:
             logger.info(traceback.format_exc())
             sys.exit(-1)
