@@ -568,16 +568,18 @@ class PrusaSlicer(BaseSlicer):
         return self.layer_height
 
     def parse_object_height(self) -> Optional[float]:
-        matches = re.findall(
-            r";BEFORE_LAYER_CHANGE\n(?:.*\n)?;(\d+\.?\d*)", self.footer_data)
-        if matches:
-            try:
-                matches = [float(m) for m in matches]
-            except Exception:
-                pass
-            else:
-                return max(matches)
-        return regex_find_max_float(r"G1\sZ(%F)\sF", self.footer_data)
+        result = regex_find_float(r"; max_z_height: (%F)", self.header_data)
+        if result is not None:
+            return result
+        for pattern in (
+            r";LAYER_CHANGE\n;Z:(%F)",
+            r";BEFORE_LAYER_CHANGE\n(?:.*\n)?;(%F)",
+            r"G1\sZ(%F)\sF"
+        ):
+            result = regex_find_max_float(pattern, self.footer_data)
+            if result is not None:
+                return result
+        return None
 
     def parse_filament_total(self) -> Optional[float]:
         line = regex_find_string(
