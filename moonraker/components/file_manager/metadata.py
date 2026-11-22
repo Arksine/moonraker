@@ -599,7 +599,7 @@ class PrusaSlicer(BaseSlicer):
 
     def parse_filament_weights(self) -> Optional[List[float]]:
         line = regex_find_string(
-            r'filament\sused\s\[g\]\s=\s(%S)\n', self.config_data, None
+            r'; filament used \[g\] = (.+?)[;\n]', self.config_data, None
         )
         if line:
             weights = regex_find_floats(r"(%F)", line)
