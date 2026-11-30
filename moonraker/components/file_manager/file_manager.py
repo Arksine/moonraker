@@ -1389,9 +1389,10 @@ class BaseFileSystemObserver:
             parent_dir = pathlib.Path(parent)
             for dname in dirs:
                 dir_path = parent_dir.joinpath(dname)
-                if not dir_path.exists():
+                try:
+                    st = dir_path.stat()
+                except (FileNotFoundError, NotADirectoryError):
                     continue
-                st = dir_path.stat()
                 key = (st.st_dev, st.st_ino)
                 if key not in visited_dirs:
                     visited_dirs.add(key)
