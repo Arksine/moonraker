@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog].
 - **authorization**: Revert API Key checking to previous behavior.  When
   API key authentication is disabled fall back to trusted user authentication.
 
+### Added
+- **metadata**: Added support for parsed result validation.
+- **metadata**: Extended PrusaSlicer object height parsing to include newer
+  Z values reported in PrusaSlicer and its variants.  Added support for
+  Orcaslicer's "max_z_height" metadata field.
+
+### Fixed
+- **spoolman**:  Fix last position tracking bug when Klippy restarts.
+- **metadata**:  Fix PrusaSlicer filament weight parsing for older versions.
+
 ## [0.11.0] - 2026-08-25
 
 ### Changed

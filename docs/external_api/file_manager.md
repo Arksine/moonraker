@@ -298,6 +298,8 @@ GET /server/files/metadata?filename=tools/drill.gcode
 | `print_start_time`      |  float   | The most recent start time the gcode file was printed. Will  |
 |                         |          | be `null` if the file has yet to be printed.                 |^
 | `filename`              |  string  | Path to the gcode file, relative to the `gcodes` root.       |
+| `parsing_errors`        | [object] | A list of `Parsing Error` objects.                           |
+|                         |          | #parsing-error-spec                                          |+
 { #gcode-metadata-spec }
 
 | Field           |  Type  | Description                                                     |
@@ -318,6 +320,12 @@ GET /server/files/metadata?filename=tools/drill.gcode
 |                           | component must be loaded for the metadata processor to detect if |^
 |                           | a file has been processed by `klipper_estimator`.                |^
 { #file-processor-app-desc } File Processors
+
+| Field     |  Type  | Description                                                       |
+| --------- | :----: | ----------------------------------------------------------------- |
+| `field`   | string | The name of the metadata field which generated the parsing error. |
+| `message` | string | A description of the error that was encountered during parsing.   |
+{ #parsing-error-spec } Parsing Error
 
 //// Note
 Metadata field availability depends on the Slicer application and its
