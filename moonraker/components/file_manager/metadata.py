@@ -46,20 +46,20 @@ try:
     decoder = msgspec.json.Decoder()
     json_dump = encoder.encode  # type: ignore # noqa: F811
     json_load = decoder.decode  # type: ignore # noqa: F811
-    def json_dump_str(obj: Any) -> str:
+    def json_dump_str(obj: Any) -> str:  # type: ignore # noqa: F811
         return json_dump(obj).decode("utf-8")
 except ImportError:
     import json
     json_load = json.loads  # type: ignore
     def json_dump(obj: Any) -> bytes:
         return json.dumps(obj, separators=(",", ":")).encode("utf-8")
-    def json_dump_str(obj: Any) -> str:
+    def json_dump_str(obj: Any) -> str:  # type: ignore # noqa: F811
         return json.dumps(obj, separators=(",", ":"))
 
 READ_SIZE = 1024 * 1024  # 1 MiB
 MAX_FIELD_CONTAINER_LENGTH = 100
-MAX_FIELD_STRING_SIZE = 10 * 1024 # 10 KiB
-MAX_METADATA_SIZE = 5 * 1024 * 1024 # 5 MiB
+MAX_FIELD_STRING_SIZE = 10 * 1024    # 10 KiB
+MAX_METADATA_SIZE = 5 * 1024 * 1024  # 5 MiB
 UFP_MODEL_PATH = "/3D/model.gcode"
 UFP_THUMB_PATH = "/Metadata/thumbnail.png"
 SUPPORTED_THUMB_FORMATS = ("png", "jpg", "qoi")
