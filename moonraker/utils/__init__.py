@@ -39,7 +39,6 @@ from typing import (
 if TYPE_CHECKING:
     from types import ModuleType
     from asyncio.trsock import TransportSocket
-    from tornado.httputil import HTTPServerRequest
 
 SYS_MOD_PATHS = glob.glob("/usr/lib/python3*/dist-packages")
 SYS_MOD_PATHS += glob.glob("/usr/lib/python3*/site-packages")
@@ -271,21 +270,10 @@ def pretty_print_time(seconds: int) -> str:
         fmt_list.append(f"{val} {ident}" if val == 1 else f"{val} {ident}s")
     return ", ".join(fmt_list)
 
-def parse_ip_address(address: str | None, log_err: bool = False) -> IPAddress | None:
+def parse_ip_address(address: str | None) -> IPAddress | None:
     if address:
         try:
             return ipaddress.ip_address(address)
         except ValueError:
-            if log_err:
-                logging.exception(f"Failed to Parse IP Address {address}")
+            logging.debug(f"Failed to Parse IP Address {address}", exc_info=True)
     return None
-
-def get_proxy_ip(request: HTTPServerRequest) -> str | None:
-    ctx = getattr(request.connection, "context", None)
-    return getattr(ctx, "_orig_remote_ip", None)
-
-def check_request_proxied(request: HTTPServerRequest) -> bool:
-    return (
-        "X-Forwarded-For" in request.headers or
-        "X-Real-Ip" in request.headers
-    )

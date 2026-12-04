@@ -21,7 +21,6 @@ import logging
 from tornado.web import HTTPError
 from libnacl.sign import Signer, Verifier
 from ..utils import json_wrapper as jsonw
-from ..utils import parse_ip_address, get_proxy_ip
 from ..common import RequestType, TransportType, SqlTableDefinition, UserInfo
 
 # Annotation imports
@@ -37,7 +36,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
-    from ..common import WebRequest
+    from ..common import WebRequest, IPInfo
     from .websockets import WebsocketManager
     from tornado.httputil import HTTPServerRequest
     from .database import MoonrakerDatabase as DBComp
@@ -45,7 +44,7 @@ if TYPE_CHECKING:
     from .ldap import MoonrakerLDAP
     IPAddr = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
     IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
-    OneshotToken = Tuple[IPAddr, Optional[UserInfo], asyncio.Handle]
+    OneshotToken = Tuple[IPInfo, Optional[UserInfo], asyncio.Handle]
 
 # Helpers for base64url encoding and decoding
 def base64url_encode(data: bytes) -> bytes:
@@ -156,7 +155,7 @@ class Authorization:
         hi = self.server.get_host_info()
         self.issuer = f"http://{hi['hostname']}:{hi['port']}"
         self.public_jwks: Dict[str, Dict[str, Any]] = {}
-        self.trusted_users: Dict[IPAddr, Dict[str, Any]] = {}
+        self.trusted_users: Dict[IPInfo, Dict[str, Any]] = {}
         self.trusted_proxies: List[IPAddr] = []
         self.last_proxy_clear_time: float = time.time()
         self.oneshot_tokens: Dict[str, OneshotToken] = {}
@@ -347,14 +346,25 @@ class Authorization:
         return self.api_key
 
     async def _handle_oneshot_request(self, web_request: WebRequest) -> str:
-        ip = web_request.get_ip_address()
-        assert ip is not None
+        ip_info = web_request.get_ip_info()
+        assert ip_info.address is not None
         user_info = web_request.get_current_user()
-        return self.get_oneshot_token(ip, user_info)
+        return self.get_oneshot_token(ip_info, user_info)
 
     async def _handle_login(self, web_request: WebRequest) -> Dict[str, Any]:
-        ip = web_request.get_ip_address()
-        if ip is not None and self.check_logins_maxed(ip):
+        ip_info = web_request.get_ip_info()
+        ip = ip_info.address
+        if ip_info.is_proxied:
+            # If the request is proxied only use the IP supplied by
+            # X-Headers if the proxy is trusted
+            try:
+                await self._check_trusted_proxy(ip_info)
+            except HTTPError:
+                ip = ip_info.proxy_addr
+        if ip is None:
+            # Fall back to a dummy address if no IP is detected
+            ip = ipaddress.ip_address("0.0.0.0")
+        if self.check_logins_maxed(ip):
             raise HTTPError(
                 401, "Unauthorized, Maximum Login Attempts Reached"
             )
@@ -402,11 +412,16 @@ class Authorization:
         login_req = self.force_logins and len(self.users) > 1
         request_trusted: Optional[bool] = None
         user = web_request.get_current_user()
-        req_ip = web_request.ip_addr
+        ip_info = web_request.get_ip_info()
         if user is not None and user.username == TRUSTED_USER:
             request_trusted = True
-        elif req_ip is not None:
-            request_trusted = await self._check_authorized_ip(req_ip)
+        elif ip_info.address is not None:
+            request_trusted = await self._check_authorized_ip(ip_info.address)
+            if request_trusted and ip_info.is_proxied:
+                try:
+                    await self._check_trusted_proxy(ip_info)
+                except HTTPError:
+                    request_trusted = False
         return {
             "default_source": self.default_source,
             "available_sources": sources,
@@ -748,11 +763,11 @@ class Authorization:
 
     def _prune_conn_handler(self, eventtime: float) -> float:
         cur_time = time.time()
-        for ip, user_info in list(self.trusted_users.items()):
+        for ip_info, user_info in list(self.trusted_users.items()):
             exp_time: float = user_info['expires_at']
             if cur_time >= exp_time:
-                self.trusted_users.pop(ip, None)
-                logging.info(f"Trusted Connection Expired, IP: {ip}")
+                self.trusted_users.pop(ip_info, None)
+                logging.info(f"Trusted Connection Expired, IP: {ip_info.address}")
         for ip, fqdn_info in list(self.fqdn_cache.items()):
             exp_time = fqdn_info["expires_at"]
             if cur_time >= exp_time:
@@ -768,12 +783,12 @@ class Authorization:
     def _oneshot_token_expire_handler(self, token):
         self.oneshot_tokens.pop(token, None)
 
-    def get_oneshot_token(self, ip_addr: IPAddr, user: Optional[UserInfo]) -> str:
+    def get_oneshot_token(self, ip_info: IPInfo, user: Optional[UserInfo]) -> str:
         token = base64.b32encode(os.urandom(20)).decode()
         event_loop = self.server.get_event_loop()
         hdl = event_loop.delay_callback(
             ONESHOT_TIMEOUT, self._oneshot_token_expire_handler, token)
-        self.oneshot_tokens[token] = (ip_addr, user, hdl)
+        self.oneshot_tokens[token] = (ip_info, user, hdl)
         return token
 
     def _check_json_web_token(
@@ -824,34 +839,30 @@ class Authorization:
             return fqdn in self.trusted_domains
         return False
 
-    async def _check_trusted_connection(
-        self, ip: Optional[IPAddr]
-    ) -> Optional[UserInfo]:
-        if ip is not None:
+    async def _check_trusted_connection(self, ip_info: IPInfo) -> Optional[UserInfo]:
+        if ip_info.address is not None:
             curtime = time.time()
             exp_time = curtime + TRUSTED_CONNECTION_TIMEOUT
-            if ip in self.trusted_users:
-                self.trusted_users[ip]["expires_at"] = exp_time
-                return self.trusted_users[ip]["user"]
-            elif await self._check_authorized_ip(ip):
-                logging.info(
-                    f"Trusted Connection Detected, IP: {ip}")
-                self.trusted_users[ip] = {
+            if ip_info in self.trusted_users:
+                self.trusted_users[ip_info]["expires_at"] = exp_time
+                return self.trusted_users[ip_info]["user"]
+            elif await self._check_authorized_ip(ip_info.address):
+                await self._check_trusted_proxy(ip_info)
+                logging.info(f"Trusted Connection Detected, IP: {ip_info.address}")
+                self.trusted_users[ip_info] = {
                     "user": UserInfo(TRUSTED_USER, "", curtime),
                     "expires_at": exp_time
                 }
-                return self.trusted_users[ip]["user"]
+                return self.trusted_users[ip_info]["user"]
         return None
 
-    def _check_oneshot_token(
-        self, token: str, cur_ip: Optional[IPAddr]
-    ) -> Optional[UserInfo]:
+    def _check_oneshot_token(self, token: str, ip_info: IPInfo) -> Optional[UserInfo]:
         if token in self.oneshot_tokens:
-            ip_addr, user, hdl = self.oneshot_tokens.pop(token)
+            token_ip_info, user, hdl = self.oneshot_tokens.pop(token)
             hdl.cancel()
-            if cur_ip != ip_addr:
-                logging.info(f"Oneshot Token IP Mismatch: expected{ip_addr}"
-                             f", Recd: {cur_ip}")
+            if ip_info != token_ip_info:
+                logging.info(f"Oneshot Token IP Mismatch: expected {token_ip_info}"
+                             f", Recd: {ip_info}")
                 return None
             return user
         else:
@@ -862,16 +873,25 @@ class Authorization:
             return False
         return self.failed_logins.get(ip_addr, 0) >= self.max_logins
 
-    async def _check_trusted_proxy(self, ip: IPAddr) -> None:
-        if ip in self.trusted_proxies:
+    async def _check_trusted_proxy(self, ip_info: IPInfo) -> None:
+        if not ip_info.is_proxied or ip_info.address == ip_info.proxy_addr:
             return
-        if await self._check_authorized_ip(ip):
-            self.trusted_proxies.append(ip)
+        proxy_ip = ip_info.proxy_addr
+        if proxy_ip is None:
+            # This shouldn't be reachable as IPInfo.is_proxied returns
+            # false when the proxy address is not set.  This check is
+            # kept to satisfy the type checker AND to avoid issues
+            # if the behavior of IPInfo.is_proxied is changed.
+            raise HTTPError(401, "Invalid Proxy IP address")
+        if proxy_ip in self.trusted_proxies:
             return
-        raise HTTPError(401, f"Proxy address {ip} not trusted")
+        if await self._check_authorized_ip(proxy_ip):
+            self.trusted_proxies.append(proxy_ip)
+            return
+        raise HTTPError(401, f"Proxy address {proxy_ip} not trusted")
 
     async def authenticate_request(
-        self, request: HTTPServerRequest, auth_required: bool = True
+        self, request: HTTPServerRequest, ip_info: IPInfo, auth_required: bool = True
     ) -> Optional[UserInfo]:
         if request.method == "OPTIONS":
             return None
@@ -882,10 +902,9 @@ class Authorization:
             return jwt_user
 
         # Check oneshot access token
-        ip = parse_ip_address(request.remote_ip, True)
         ost: Optional[List[bytes]] = request.arguments.get('token', None)
         if ost is not None:
-            ost_user = self._check_oneshot_token(ost[-1].decode(), ip)
+            ost_user = self._check_oneshot_token(ost[-1].decode(), ip_info)
             if ost_user is not None:
                 return ost_user
 
@@ -910,17 +929,15 @@ class Authorization:
 
         # Check if IP is trusted.  If this endpoint doesn't require authentication
         # then it is acceptable to return None
-        trusted_user = await self._check_trusted_connection(ip)
+        try:
+            trusted_user = await self._check_trusted_connection(ip_info)
+        except HTTPError:
+            if auth_required:
+                raise
+            return None
         if trusted_user is not None:
-            # If the request is proxied make sure that the proxy is trusted
-            proxy_ip_str = get_proxy_ip(request)
-            orig_ip: IPAddr | None = None
-            if proxy_ip_str != request.remote_ip:
-                orig_ip = parse_ip_address(proxy_ip_str, True)
-            if auth_required and orig_ip is not None:
-                await self._check_trusted_proxy(orig_ip)
             return trusted_user
-        if not auth_required:
+        elif not auth_required:
             return None
 
         raise HTTPError(401, "Unauthorized")

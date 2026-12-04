@@ -14,8 +14,9 @@ from ..common import (
     WebRequest,
     BaseRemoteConnection,
     TransportType,
+    IPInfo
 )
-from ..utils import ServerError, parse_ip_address, check_request_proxied
+from ..utils import ServerError
 
 # Annotation imports
 from typing import (
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
     from .application import MoonrakerApp
     from .extensions import ExtensionManager
     from .authorization import Authorization
-    from ..utils import IPAddress
     ConvType = Union[str, bool, float, int]
     ArgVal = Union[None, int, float, bool, str]
     RPCCallback = Callable[..., Coroutine]
@@ -236,13 +236,13 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
 
     def initialize(self) -> None:
         self.on_create(self.settings['server'])
-        self._ip_addr = parse_ip_address(self.request.remote_ip)
+        self._ip_info = IPInfo.from_request(self)
         self.last_pong_time: float = self.eventloop.get_loop_time()
         self.cors_allowed: bool = False
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return self._ip_addr
+    def ip_info(self) -> IPInfo:
+        return self._ip_info
 
     @property
     def hostname(self) -> str:
@@ -256,9 +256,8 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
         self.set_nodelay(True)
         self._connected_time = self.eventloop.get_loop_time()
         agent = self.request.headers.get("User-Agent", "")
-        is_proxy = check_request_proxied(self.request)
         logging.info(f"Websocket Opened: ID: {self.uid}, "
-                     f"Proxied: {is_proxy}, "
+                     f"Proxied: {self._ip_info.is_proxied}, "
                      f"User Agent: {agent}, "
                      f"Host Name: {self.hostname}")
         self.wsm.add_client(self)
@@ -323,7 +322,9 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
         auth: AuthComp = self.server.lookup_component('authorization', None)
         if auth is not None:
             try:
-                self._user_info = await auth.authenticate_request(self.request)
+                self._user_info = await auth.authenticate_request(
+                    self.request, self._ip_info
+                )
             except Exception as e:
                 logging.info(f"Websocket Failed Authentication: {e}")
                 self._user_info = None
@@ -343,7 +344,7 @@ class BridgeSocket(WebSocketHandler):
         self.wsm: WebsocketManager = self.server.lookup_component("websockets")
         self.eventloop = self.server.get_event_loop()
         self.uid = id(self)
-        self._ip_addr = parse_ip_address(self.request.remote_ip)
+        self._ip_info = IPInfo.from_request(self)
         self.last_pong_time: float = self.eventloop.get_loop_time()
         self.is_closed = False
         self.klippy_writer: Optional[asyncio.StreamWriter] = None
@@ -352,8 +353,8 @@ class BridgeSocket(WebSocketHandler):
         self.cors_allowed: bool = False
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return self._ip_addr
+    def ip_info(self) -> IPInfo:
+        return self._ip_info
 
     @property
     def hostname(self) -> str:
@@ -364,9 +365,8 @@ class BridgeSocket(WebSocketHandler):
         self.set_nodelay(True)
         self._connected_time = self.eventloop.get_loop_time()
         agent = self.request.headers.get("User-Agent", "")
-        is_proxy = check_request_proxied(self.request)
         logging.info(f"Bridge Socket Opened: ID: {self.uid}, "
-                     f"Proxied: {is_proxy}, "
+                     f"Proxied: {self._ip_info.is_proxied}, "
                      f"User Agent: {agent}, "
                      f"Host Name: {self.hostname}")
         self.wsm.add_bridge_connection(self)
@@ -465,7 +465,9 @@ class BridgeSocket(WebSocketHandler):
             )
         auth: AuthComp = self.server.lookup_component("authorization", None)
         if auth is not None:
-            self.current_user = await auth.authenticate_request(self.request)
+            self.current_user = await auth.authenticate_request(
+                self.request, self._ip_info
+            )
             if "Origin" in self.request.headers:
                 origin = self.request.headers.get("Origin")
             else:

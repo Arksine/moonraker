@@ -25,10 +25,7 @@ from tornado.httpserver import HTTPServer
 from tornado.log import access_log
 from ..utils import (
     ServerError,
-    source_info,
-    parse_ip_address,
-    get_proxy_ip,
-    check_request_proxied
+    source_info
 )
 from ..common import (
     JsonRPC,
@@ -37,7 +34,8 @@ from ..common import (
     APITransport,
     TransportType,
     RequestType,
-    KlippyState
+    KlippyState,
+    IPInfo
 )
 from ..utils import json_wrapper as jsonw
 from streaming_form_data import StreamingFormDataParser, ParseFailedException
@@ -64,7 +62,6 @@ if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
     from ..common import UserInfo
     from .klippy_connection import KlippyConnection as Klippy
-    from ..utils import IPAddress
     from .websockets import WebsocketManager, WebSocket
     from .file_manager.file_manager import FileManager
     from .announcements import Announcements
@@ -129,12 +126,14 @@ class PrimaryRouter(MutableRouter):
     def __init__(self, config: ConfigHelper) -> None:
         server = config.get_server()
         max_ws_conns = config.getint('max_websocket_connections', MAX_WS_CONNS_DEFAULT)
+        use_xheaders = config.getboolean("use_xheaders", True)
         self.verbose_logging = server.is_verbose_enabled()
         tornado_ver = tornado.version_info
         app_args: Dict[str, Any] = {
             'serve_traceback': self.verbose_logging,
             'websocket_ping_interval': None if tornado_ver < (6, 5) else 10.,
             'server': server,
+            'use_xheaders': use_xheaders,
             'max_websocket_connections': max_ws_conns,
             'log_function': self.log_request
         }
@@ -172,11 +171,14 @@ class PrimaryRouter(MutableRouter):
         username = "No User"
         if user is not None:
             username = user.username
-        proxy_ip = get_proxy_ip(req)
-        if proxy_ip is not None and check_request_proxied(req):
-            summary = f"{req.method} {req.uri} ({req.remote_ip} via {proxy_ip})"
+        ip_info = getattr(handler, "_ip_info", None)
+        if ip_info is None:
+            ip_info = IPInfo.from_request(handler)
+        if ip_info.is_proxied:
+            proxy_ip = ip_info.proxy_addr
+            summary = f"{req.method} {req.uri} ({ip_info.address} via {proxy_ip})"
         else:
-            summary = f"{req.method} {req.uri} ({req.remote_ip})"
+            summary = f"{req.method} {req.uri} ({ip_info.address})"
         log_method(
             f"{status_code} {summary} [{username}] {request_time:.2f}ms"
         )
@@ -211,7 +213,6 @@ class MoonrakerApp:
             "/server/redirect",
             "/server/jsonrpc"
         ]
-        self.use_xheaders = config.getboolean("use_xheaders", True)
         self.max_upload_size = config.getint('max_upload_size', 1024)
         self.max_upload_size *= 1024 * 1024
 
@@ -290,7 +291,7 @@ class MoonrakerApp:
         return item
 
     @property
-    def route_prefix(self):
+    def route_prefix(self) -> str:
         return self._route_prefix
 
     def parse_endpoint(self, http_path: str) -> str:
@@ -325,7 +326,7 @@ class MoonrakerApp:
         self, port: int, address: str, **kwargs
     ) -> Optional[HTTPServer]:
         args: Dict[str, Any]
-        args = dict(max_body_size=MAX_BODY_SIZE, xheaders=self.use_xheaders)
+        args = dict(max_body_size=MAX_BODY_SIZE)
         args.update(kwargs)
         svr = HTTPServer(self.mutable_router, **args)
         try:
@@ -502,6 +503,7 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
         self.server: Server = self.settings['server']
         self.auth_required: bool = True
         self.cors_enabled = False
+        self._ip_info = IPInfo.from_request(self)
 
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
@@ -515,7 +517,7 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
             if self.cors_enabled:
                 _set_cors_headers(self)
             self.current_user = await auth.authenticate_request(
-                self.request, self.auth_required
+                self.request, self._ip_info, self.auth_required
             )
 
     def options(self, *args, **kwargs) -> None:
@@ -559,6 +561,7 @@ class AuthorizedFileHandler(tornado.web.StaticFileHandler):
         super(AuthorizedFileHandler, self).initialize(path, default_filename)
         self.server: Server = self.settings['server']
         self.cors_enabled = False
+        self._ip_info = IPInfo.from_request(self)
 
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
@@ -572,7 +575,7 @@ class AuthorizedFileHandler(tornado.web.StaticFileHandler):
             if self.cors_enabled:
                 _set_cors_headers(self)
             self.current_user = await auth.authenticate_request(
-                self.request, self._check_need_auth()
+                self.request, self._ip_info, self._check_need_auth()
             )
 
     def options(self, *args, **kwargs) -> None:
@@ -710,9 +713,8 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
         try:
-            ip = parse_ip_address(self.request.remote_ip)
             result = await self.api_defintion.request(
-                args, req_type, transport, ip, self.current_user
+                args, req_type, transport, self._ip_info, self.current_user
             )
         except ServerError as e:
             if self.server.is_verbose_enabled():
@@ -745,8 +747,8 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
         return self.current_user
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return parse_ip_address(self.request.remote_ip)
+    def ip_info(self) -> IPInfo:
+        return self._ip_info
 
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
@@ -960,7 +962,7 @@ class FileUploadHandler(AuthorizedRequestHandler):
             await ret
         content_type: str = self.request.headers.get("Content-Type", "")
         logging.info(
-            f"Upload Request Received from {self.request.remote_ip}\n"
+            f"Upload Request Received from {self._ip_info.address}\n"
             f"Content-Type: {content_type}"
         )
         fm: FileManager = self.server.lookup_component("file_manager")
@@ -1107,13 +1109,14 @@ class RedirectHandler(AuthorizedRequestHandler):
 class WelcomeHandler(tornado.web.RequestHandler):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
+        self._ip_info = IPInfo.from_request(self)
 
     async def get(self) -> None:
         summary: List[str] = []
         auth: AuthComp = self.server.lookup_component("authorization", None)
         if auth is not None:
             try:
-                await auth.authenticate_request(self.request)
+                await auth.authenticate_request(self.request, self._ip_info)
             except tornado.web.HTTPError:
                 authorized = False
             else:
@@ -1173,7 +1176,7 @@ class WelcomeHandler(tornado.web.RequestHandler):
         svc_info = machine.get_moonraker_service_info()
         sudo_req_msg = "<br/>".join(machine.sudo_request_messages)
         context: Dict[str, Any] = {
-            "remote_ip": self.request.remote_ip,
+            "remote_ip": self._ip_info.address,
             "authorized": authorized,
             "cors_enabled": cors_enabled,
             "version": self.server.get_app_args()["software_version"],

@@ -14,7 +14,7 @@ import dataclasses
 import time
 from enum import Enum, Flag, auto
 from abc import ABCMeta, abstractmethod
-from .utils import Sentinel
+from .utils import Sentinel, parse_ip_address
 from .utils import json_wrapper as jsonw
 from .utils.exceptions import ServerError, AgentError
 
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from .components.database import DBProviderWrapper
     from .utils import IPAddress
     from asyncio import Future
+    from tornado.web import RequestHandler
     _C = TypeVar("_C", str, bool, float, int)
     _F = TypeVar("_F", bound="ExtendedFlag")
     ConvType = Union[str, bool, float, int]
@@ -179,6 +180,39 @@ class RenderableTemplate(metaclass=ABCMeta):
     async def render_async(self, context: Dict[str, Any] = {}) -> str:
         ...
 
+@dataclasses.dataclass(frozen=True)
+class IPInfo:
+    address: IPAddress | None
+    proxy_addr: IPAddress | None
+
+    @property
+    def is_proxied(self) -> bool:
+        return self.proxy_addr is not None
+
+    @classmethod
+    def from_request(cls, request_hdlr: RequestHandler) -> IPInfo:
+        request = request_hdlr.request
+        use_xheaders: bool = request_hdlr.settings["use_xheaders"]
+        remote_ip = parse_ip_address(request.remote_ip)
+        proxy_ip: IPAddress | None = None
+        if remote_ip is not None and use_xheaders:
+            xh_ip: str = request.headers.get("X-Forwarded-For", "")
+            for xh_ip in map(str.strip, reversed(xh_ip.split(","))):
+                # Assume that the original IP is a trusted proxy, the actual
+                # test for trust will occur during the authentication step.
+                # Use the rightmost IP address that does not match the proxy
+                # IP if it exists.
+                if xh_ip != str(remote_ip):
+                    break
+            # Prefer X-Real-Ip if its supplied
+            xh_ip = request.headers.get("X-Real-Ip", xh_ip).strip()
+            x_ip_addr = parse_ip_address(xh_ip)
+            if x_ip_addr is not None:
+                proxy_ip = remote_ip
+                remote_ip = x_ip_addr
+        return cls(remote_ip, proxy_ip)
+
+
 @dataclasses.dataclass
 class UserInfo:
     username: str
@@ -224,11 +258,11 @@ class APIDefinition:
         args: Dict[str, Any],
         request_type: RequestType,
         transport: Optional[APITransport] = None,
-        ip_addr: Optional[IPAddress] = None,
+        ip_info: Optional[IPInfo] = None,
         user: Optional[UserInfo] = None
     ) -> Coroutine:
         return self.callback(
-            WebRequest(self.endpoint, args, request_type, transport, ip_addr, user)
+            WebRequest(self.endpoint, args, request_type, transport, ip_info, user)
         )
 
     @property
@@ -318,8 +352,8 @@ class APITransport:
         return None
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return None
+    def ip_info(self) -> IPInfo:
+        return IPInfo(None, None)
 
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
@@ -531,14 +565,16 @@ class WebRequest:
         args: Dict[str, Any],
         request_type: RequestType = RequestType(0),
         transport: Optional[APITransport] = None,
-        ip_addr: Optional[IPAddress] = None,
+        ip_info: Optional[IPInfo] = None,
         user: Optional[UserInfo] = None
     ) -> None:
         self.endpoint = endpoint
         self.args = args
         self.transport = transport
         self.request_type = request_type
-        self.ip_addr: Optional[IPAddress] = ip_addr
+        if ip_info is None:
+            ip_info = IPInfo(None, None)
+        self.ip_info = ip_info
         self.current_user = user
 
     def get_endpoint(self) -> str:
@@ -561,8 +597,8 @@ class WebRequest:
             return self.transport
         return None
 
-    def get_ip_address(self) -> Optional[IPAddress]:
-        return self.ip_addr
+    def get_ip_info(self) -> IPInfo:
+        return self.ip_info
 
     def get_current_user(self) -> Optional[UserInfo]:
         return self.current_user
@@ -839,7 +875,8 @@ class JsonRPC:
         try:
             transport.screen_rpc_request(api_definition, request_type, params)
             result = await api_definition.request(
-                params, request_type, transport, transport.ip_addr, transport.user_info
+                params, request_type, transport, transport.ip_info,
+                transport.user_info
             )
         except TypeError as e:
             return self.build_error(
