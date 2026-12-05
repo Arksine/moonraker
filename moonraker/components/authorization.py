@@ -21,6 +21,7 @@ import logging
 from tornado.web import HTTPError
 from libnacl.sign import Signer, Verifier
 from ..utils import json_wrapper as jsonw
+from ..utils.exceptions import ServerError
 from ..common import RequestType, TransportType, SqlTableDefinition, UserInfo
 
 # Annotation imports
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
     from ..common import WebRequest, IPInfo
     from .websockets import WebsocketManager
+    from .application import MoonrakerApp
     from tornado.httputil import HTTPServerRequest
     from .database import MoonrakerDatabase as DBComp
     from .database import DBProviderWrapper
@@ -122,6 +124,9 @@ class UserSqlDefinition(SqlTableDefinition):
                     user_vals
                 )
             db_provider.wipe_local_namespace("authorized_users")
+
+class JWTExpiredError(ServerError):
+    pass
 
 class Authorization:
     def __init__(self, config: ConfigHelper) -> None:
@@ -670,9 +675,7 @@ class Authorization:
         jwt_sig = base64url_encode(sig)
         return b".".join([jwt_msg, jwt_sig]).decode()
 
-    def decode_jwt(
-        self, token: str, token_type: str = "access", check_exp: bool = True
-    ) -> UserInfo:
+    def decode_jwt(self, token: str, token_type: str = "access") -> UserInfo:
         message, sig = token.rsplit('.', maxsplit=1)
         enc_header, enc_payload = message.split('.')
         header: Dict[str, Any] = jsonw.loads(base64url_decode(enc_header))
@@ -689,8 +692,13 @@ class Authorization:
         public_key = self._public_key_from_jwk(self.public_jwks[jwk_id])
         public_key.verify(sig_bytes + message.encode())
 
-        # validate claims
         payload: Dict[str, Any] = jsonw.loads(base64url_decode(enc_payload))
+        user_name: str = payload["username"]
+        user_info: Optional[UserInfo] = self.users.get(user_name)
+
+        # validate claims
+        if user_info is None:
+            raise self.server.error(f"Unknown user {user_name}", 401)
         if payload['token_type'] != token_type:
             raise self.server.error(
                 f"JWT Token type mismatch: Expected {token_type}, "
@@ -699,14 +707,9 @@ class Authorization:
             raise self.server.error("Invalid JWT Issuer", 401)
         if payload['aud'] != "Moonraker":
             raise self.server.error("Invalid JWT Audience", 401)
-        if check_exp and payload['exp'] < int(time.time()):
-            raise self.server.error("JWT Expired", 401)
+        if payload['exp'] < int(time.time()):
+            raise JWTExpiredError("JWT Expired", 401)
 
-        # get user
-        user_info: Optional[UserInfo] = self.users.get(
-            payload.get('username', ""), None)
-        if user_info is None:
-            raise self.server.error("Unknown user", 401)
         return user_info
 
     def validate_jwt(self, token: str) -> UserInfo:
@@ -791,9 +794,7 @@ class Authorization:
         self.oneshot_tokens[token] = (ip_info, user, hdl)
         return token
 
-    def _check_json_web_token(
-        self, request: HTTPServerRequest, required: bool = True
-    ) -> Optional[UserInfo]:
+    def _check_json_web_token(self, request: HTTPServerRequest) -> Optional[UserInfo]:
         auth_token: Optional[str] = request.headers.get("Authorization")
         if auth_token is None:
             auth_token = request.headers.get("X-Access-Token")
@@ -806,11 +807,7 @@ class Authorization:
         else:
             return None
         if auth_token:
-            try:
-                return self.decode_jwt(auth_token, check_exp=required)
-            except Exception:
-                logging.exception(f"JWT Decode Error {auth_token}")
-                raise HTTPError(401, "JWT Decode Error")
+            return self.decode_jwt(auth_token)
         return None
 
     async def _check_authorized_ip(self, ip: IPAddr) -> bool:
@@ -897,7 +894,21 @@ class Authorization:
             return None
 
         # Check JSON Web Token
-        jwt_user = self._check_json_web_token(request, auth_required)
+        try:
+            jwt_user = self._check_json_web_token(request)
+        except Exception as e:
+            if isinstance(e, JWTExpiredError):
+                # Special handling for the refresh endpoint.  Expired tokens
+                # are allowed as the refresh token itself is used to finalize
+                # authentication.
+                app: MoonrakerApp = self.server.lookup_component("application")
+                endpoint = app.parse_endpoint(request.path)
+                if endpoint == "/access/refresh_jwt":
+                    logging.info(
+                        "Expired access token detected for /access/refresh_jwt request."
+                    )
+                    return None
+            raise HTTPError(401, "JWT Decode Error") from e
         if jwt_user is not None:
             return jwt_user
 
