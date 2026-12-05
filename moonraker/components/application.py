@@ -509,6 +509,13 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
         if getattr(self, "cors_enabled", False):
             _set_cors_headers(self)
 
+    def _check_origin(self, origin: str | None) -> None:
+        if origin is not None:
+            host = self.request.headers.get("Host")
+            origin = urllib.parse.urlsplit(origin).netloc.lower()
+            if origin != host:
+                raise tornado.web.HTTPError(403, "Cross Origin Requests Forbidden")
+
     async def prepare(self) -> None:
         auth: AuthComp = self.server.lookup_component('authorization', None)
         if auth is not None:
@@ -516,6 +523,8 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
             self.cors_enabled = await auth.check_cors(origin)
             if self.cors_enabled:
                 _set_cors_headers(self)
+            else:
+                self._check_origin(origin)
             self.current_user = await auth.authenticate_request(
                 self.request, self._ip_info, self.auth_required
             )
@@ -567,13 +576,25 @@ class AuthorizedFileHandler(tornado.web.StaticFileHandler):
         if getattr(self, "cors_enabled", False):
             _set_cors_headers(self)
 
+    def _check_origin(self, origin: str | None) -> None:
+        if origin is not None:
+            host = self.request.headers.get("Host")
+            origin = urllib.parse.urlsplit(origin).netloc.lower()
+            if origin != host:
+                raise tornado.web.HTTPError(403, "Cross Origin Requests Forbidden")
+
     async def prepare(self) -> None:
         auth: AuthComp = self.server.lookup_component('authorization', None)
         if auth is not None:
             origin: Optional[str] = self.request.headers.get("Origin")
             self.cors_enabled = await auth.check_cors(origin)
             if self.cors_enabled:
+                # set cors headers prior to authentication so valid
+                # CORS connections get the appropriate error if auth
+                # fails
                 _set_cors_headers(self)
+            else:
+                self._check_origin(origin)
             self.current_user = await auth.authenticate_request(
                 self.request, self._ip_info, self._check_need_auth()
             )
@@ -1071,6 +1092,9 @@ class AuthorizedErrorHandler(AuthorizedRequestHandler):
         self.set_status(404)
         raise tornado.web.HTTPError(404)
 
+    def _check_origin(self, origin: str | None) -> None:
+        pass
+
     def check_xsrf_cookie(self) -> None:
         pass
 
@@ -1113,50 +1137,37 @@ class WelcomeHandler(tornado.web.RequestHandler):
 
     async def get(self) -> None:
         summary: List[str] = []
-        auth: AuthComp = self.server.lookup_component("authorization", None)
-        if auth is not None:
-            try:
-                await auth.authenticate_request(self.request, self._ip_info)
-            except tornado.web.HTTPError:
-                authorized = False
-            else:
-                authorized = True
-            if authorized:
-                summary.append(
-                    "Your device is authorized to access Moonraker's API."
-                )
-            else:
-                summary.append(
-                    "Your device is not authorized to access Moonraker's API. "
-                    "This is normal if you intend to use API Key "
-                    "authentication or log in as an authenticated user.  "
-                    "Otherwise you need to add your IP address to the "
-                    "'trusted_clients' option in the [authorization] section "
-                    "of moonraker.conf."
-                )
-            cors_enabled = auth.cors_enabled()
-            if cors_enabled:
-                summary.append(
-                    "CORS is enabled.  Cross origin requests will be allowed "
-                    "for origins that match one of the patterns specified in "
-                    "the 'cors_domain' option of the [authorization] section."
-                )
-            else:
-                summary.append(
-                    "All cross origin requests will be blocked by the browser. "
-                    "The 'cors_domains' option in [authorization] must be  "
-                    "configured to enable CORS."
-                )
+        auth: Authorization = self.server.lookup_component("authorization")
+        try:
+            await auth.authenticate_request(self.request, self._ip_info)
+        except tornado.web.HTTPError:
+            authorized = False
         else:
             authorized = True
-            cors_enabled = False
+        if authorized:
             summary.append(
-                "The [authorization] component is not enabled in "
-                "moonraker.conf.  All connections will be considered trusted."
+                "Your device is authorized to access Moonraker's API."
             )
+        else:
             summary.append(
-                "All cross origin requests will be blocked by the browser.  "
-                "The [authorization] section in moonraker.conf must be "
+                "Your device is not authorized to access Moonraker's API. "
+                "This is normal if you intend to use API Key "
+                "authentication or log in as an authenticated user.  "
+                "Otherwise you need to add your IP address to the "
+                "'trusted_clients' option in the [authorization] section "
+                "of moonraker.conf."
+            )
+        cors_enabled = auth.cors_enabled()
+        if cors_enabled:
+            summary.append(
+                "CORS is enabled.  Cross origin requests will be allowed "
+                "for origins that match one of the patterns specified in "
+                "the 'cors_domain' option of the [authorization] section."
+            )
+        else:
+            summary.append(
+                "CORS is disabled, all cross origin requests will be denied. "
+                "The 'cors_domains' option in [authorization] must be  "
                 "configured to enable CORS."
             )
         kconn: Klippy = self.server.lookup_component("klippy_connection")
