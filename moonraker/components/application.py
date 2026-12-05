@@ -1119,15 +1119,24 @@ class RedirectHandler(AuthorizedRequestHandler):
             except jsonw.JSONDecodeError:
                 body_args = {}
             if 'url' not in body_args:
-                raise tornado.web.HTTPError(
-                    400, "No url argument provided")
+                raise tornado.web.HTTPError(400, "No url argument provided")
             url = body_args['url']
             assert url is not None
         # validate the url origin
+        try:
+            parsed_url = urllib.parse.urlsplit(url)
+            _ = parsed_url.port
+        except ValueError:
+            raise tornado.web.HTTPError(400, "Invalid redirect URL")
+        if (
+            parsed_url.scheme not in ("http", "https") or
+            not parsed_url.hostname or parsed_url.username is not None
+        ):
+            raise tornado.web.HTTPError(400, "Invalid redirect URL")
+        prefix = f"{parsed_url.scheme}://{parsed_url.netloc}"
         auth: AuthComp = self.server.lookup_component('authorization', None)
-        if auth is None or not await auth.check_cors(url.rstrip("/")):
-            raise tornado.web.HTTPError(
-                400, f"Unauthorized URL redirect: {url}")
+        if auth is None or not await auth.check_cors(prefix):
+            raise tornado.web.HTTPError(400, f"Unauthorized URL redirect: {url}")
         self.redirect(url)
 
 class WelcomeHandler(tornado.web.RequestHandler):
