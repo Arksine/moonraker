@@ -862,10 +862,9 @@ class FileManager:
             if dir_path:
                 filename = os.path.join(dir_path, filename)
             dest_path = os.path.abspath(os.path.join(root_path, filename))
-        # Validate the path.  Don't allow uploads to a parent of the root
-        if not dest_path.startswith(root_path):
-            raise self.server.error(
-                f"Cannot write to path: {dest_path}")
+            # Validate the path.  Don't allow uploads to a parent of the root
+            if os.path.commonpath([root_path, dest_path]) != root_path:
+                raise self.server.error(f"Cannot write to path: {dest_path}")
         start_print: bool = upload_args.get('print', "false") == "true"
         f_ext = os.path.splitext(dest_path)[-1].lower()
         unzip_ufp = f_ext == ".ufp" and root == "gcodes"
