@@ -444,15 +444,15 @@ the values accepted by the webcam's `service` option:
 | ------------------------ | ------------------------ | ------------------- |
 | MJPEG-Streamer           | `mjpegstreamer`          | Mainsail, Fluidd    |
 | Adaptive MJPEG-Streamer  | `mjpegstreamer-adaptive` | Mainsail, Fluidd    |
-| UV4L-MJPEG               | `uv4l-mjpeg`             | Mainsail            |
-| IP-Camera                | `ipstream`               | Mainsail, Fluidd    |
+| UV4L-MJPEG               | `uv4l-mjpeg`             | Mainsail, Fluidd    |
+| HTML Video               | `html-video`             | Mainsail, Fluidd    |
 | WebRTC (camera-streamer) | `webrtc-camerastreamer`  | Mainsail, Fluidd    |
 | WebRTC (go2rtc)          | `webrtc-go2rtc`          | Mainsail, Fluidd    |
-| WebRTC (MediaMTX)        | `webrtc-mediamtx`        | Mainsail            |
+| WebRTC (MediaMTX)        | `webrtc-mediamtx`        | Mainsail, Fluidd    |
 | WebRTC (Janus)           | `webrtc-janus`           | Mainsail            |
 | HLS Streamer             | `hlsstream`              | Mainsail, Fluidd    |
-| jMuxer                   | `jmuxer-stream`          | Mainsail            |
-| HTTP Page                | `iframe`                 | Fluidd              |
+| jMuxer                   | `jmuxer-stream`          | Mainsail, Fluidd    |
+| HTTP Page                | `iframe`                 | Mainsail, Fluidd    |
 ///
 
 ### `[authorization]`
