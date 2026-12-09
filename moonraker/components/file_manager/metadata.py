@@ -1096,12 +1096,12 @@ class IdeaMaker(BaseSlicer):
 
     def parse_first_layer_height(self) -> Optional[float]:
         return regex_find_float(
-            r";LAYER:0\s*.*\s*;HEIGHT:(%F)", self.header_data
+            r";LAYER:0\n;Z:[0-9.]+\n;HEIGHT:(%F)", self.header_data
         )
 
     def parse_layer_height(self) -> Optional[float]:
         return regex_find_float(
-            r";LAYER:1\s*.*\s*;HEIGHT:(%F)", self.header_data
+            r";LAYER:1\n;Z:[0-9.]+\n;HEIGHT:(%F)", self.header_data
         )
 
     def parse_object_height(self) -> Optional[float]:
