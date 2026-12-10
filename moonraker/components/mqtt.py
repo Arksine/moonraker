@@ -414,6 +414,7 @@ class MQTTClient(APITransport):
         self.status_cache: Dict[str, Dict[str, Any]] = {}
         self.status_update_timer: Optional[FlexTimer] = None
         self.last_status_time = 0.
+        self.klippy_started = False
         self.status_objs: Dict[str, Optional[List[str]]] = {}
         for key, val in status_cfg.items():
             if val is not None:
@@ -466,19 +467,29 @@ class MQTTClient(APITransport):
         )
 
     async def _handle_klippy_started(self, state: KlippyState) -> None:
-        if self.status_objs:
-            kapi: KlippyAPI = self.server.lookup_component("klippy_apis")
-            result = await kapi.subscribe_from_transport(
-                self.status_objs, self, default=None, full_response=True
-            )
-            if result is not None:
-                status: Dict[str, Any] = result["status"]
-                eventtime: float = result["eventtime"]
-                self.send_status(status, eventtime)
-            if self.status_update_timer is not None:
-                self.status_update_timer.start(delay=self.status_interval)
+        self.klippy_started = True
+        await self._publish_full_status()
+        if self.status_update_timer is not None:
+            self.status_update_timer.start(delay=self.status_interval)
+
+    async def _publish_full_status(self) -> None:
+        # (Re)subscribe to the configured status objects and publish the
+        # full response.  Updates received while the broker is disconnected
+        # are dropped, so this must also run on every (re)connect,
+        # otherwise fields that never change are never published.
+        if not self.status_objs:
+            return
+        kapi: KlippyAPI = self.server.lookup_component("klippy_apis")
+        result = await kapi.subscribe_from_transport(
+            self.status_objs, self, default=None, full_response=True
+        )
+        if result is not None:
+            status: Dict[str, Any] = result["status"]
+            eventtime: float = result["eventtime"]
+            self.send_status(status, eventtime)
 
     def _handle_klippy_disconnect(self):
+        self.klippy_started = False
         if self.status_update_timer is not None:
             self.status_update_timer.stop()
         if self.status_cache:
@@ -524,6 +535,8 @@ class MQTTClient(APITransport):
                     self.pending_acks[msg_id] = sub_fut
             self.connect_evt.set()
             self.server.send_event("mqtt:connected")
+            if self.klippy_started:
+                self.eventloop.register_callback(self._publish_full_status)
         else:
             if isinstance(reason_code, int):
                 err_str = paho_mqtt.connack_string(reason_code)
