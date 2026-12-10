@@ -18,10 +18,9 @@ import re
 import socket
 import hmac
 import logging
-from tornado.web import HTTPError
 from libnacl.sign import Signer, Verifier
 from ..utils import json_wrapper as jsonw
-from ..utils.exceptions import ServerError
+from ..utils.exceptions import ServerError, InvalidCredentialError, JWTExpiredError
 from ..common import RequestType, TransportType, SqlTableDefinition, UserInfo
 
 # Annotation imports
@@ -124,9 +123,6 @@ class UserSqlDefinition(SqlTableDefinition):
                     user_vals
                 )
             db_provider.wipe_local_namespace("authorized_users")
-
-class JWTExpiredError(ServerError):
-    pass
 
 class Authorization:
     def __init__(self, config: ConfigHelper) -> None:
@@ -333,7 +329,7 @@ class Authorization:
                     priv_key = self._load_private_key(user_info.jwt_secret)
                     jwk_id = user_info.jwk_id
                     assert jwk_id is not None
-                except (self.server.error, KeyError, AssertionError):
+                except (ServerError, KeyError, AssertionError):
                     logging.info("Invalid jwk found for user, removing")
                     user_info.jwt_secret = None
                     user_info.jwk_id = None
@@ -364,14 +360,14 @@ class Authorization:
             # X-Headers if the proxy is trusted
             try:
                 await self._check_trusted_proxy(ip_info)
-            except HTTPError:
+            except ServerError:
                 ip = ip_info.proxy_addr
         if ip is None:
             # Fall back to a dummy address if no IP is detected
             ip = ipaddress.ip_address("0.0.0.0")
         if self.check_logins_maxed(ip):
-            raise HTTPError(
-                401, "Unauthorized, Maximum Login Attempts Reached"
+            raise ServerError(
+                "Unauthorized, Maximum Login Attempts Reached", 401
             )
         try:
             ret = await self._login_jwt_user(web_request)
@@ -389,10 +385,10 @@ class Authorization:
     async def _handle_logout(self, web_request: WebRequest) -> Dict[str, str]:
         user_info = web_request.get_current_user()
         if user_info is None:
-            raise self.server.error("No user logged in")
+            raise ServerError("No user logged in")
         username: str = user_info.username
         if username in RESERVED_USERS:
-            raise self.server.error(
+            raise ServerError(
                 f"Invalid log out request for user {username}")
         jwk_id: Optional[str] = self.users[username].jwk_id
         self.users[username].jwt_secret = None
@@ -425,7 +421,7 @@ class Authorization:
             if request_trusted and ip_info.is_proxied:
                 try:
                     await self._check_trusted_proxy(ip_info)
-                except HTTPError:
+                except ServerError:
                     request_trusted = False
         return {
             "default_source": self.default_source,
@@ -441,10 +437,10 @@ class Authorization:
         try:
             user_info = self.decode_jwt(refresh_token, token_type="refresh")
         except Exception:
-            raise self.server.error("Invalid Refresh Token", 401)
+            raise ServerError("Invalid Refresh Token", 401)
         username: str = user_info.username
         if user_info.jwt_secret is None or user_info.jwk_id is None:
-            raise self.server.error("User not logged in", 401)
+            raise ServerError("User not logged in", 401)
         private_key = self._load_private_key(user_info.jwt_secret)
         jwk_id: str = user_info.jwk_id
         token = self._generate_jwt(username, jwk_id, private_key)
@@ -479,7 +475,7 @@ class Authorization:
         elif req_type == RequestType.DELETE:
             # Delete User
             return await self._delete_jwt_user(web_request)
-        raise self.server.error("Invalid Request Method")
+        raise ServerError("Invalid Request Method")
 
     async def _handle_list_request(self,
                                    web_request: WebRequest
@@ -504,19 +500,19 @@ class Authorization:
         new_pass: str = web_request.get_str('new_password')
         user_info = web_request.get_current_user()
         if user_info is None:
-            raise self.server.error("No Current User")
+            raise ServerError("No Current User")
         username = user_info.username
         if user_info.source == "ldap":
-            raise self.server.error(
-                f"Can´t Reset password for ldap user {username}")
+            raise ServerError(
+                f"Cannot Reset password for ldap user {username}")
         if username in RESERVED_USERS:
-            raise self.server.error(
+            raise ServerError(
                 f"Invalid Reset Request for user {username}")
         salt = bytes.fromhex(user_info.salt)
         hashed_pass = hashlib.pbkdf2_hmac(
             'sha256', password.encode(), salt, HASH_ITER).hex()
         if not hmac.compare_digest(hashed_pass, user_info.password):
-            raise self.server.error("Invalid Password")
+            raise ServerError("Invalid Password")
         new_hashed_pass = hashlib.pbkdf2_hmac(
             'sha256', new_pass.encode(), salt, HASH_ITER).hex()
         self.users[username].password = new_hashed_pass
@@ -533,24 +529,24 @@ class Authorization:
         password: str = web_request.get_str('password')
         source: str = web_request.get_str('source', self.default_source).lower()
         if source not in AUTH_SOURCES:
-            raise self.server.error(f"Invalid 'source': {source}")
+            raise ServerError(f"Invalid 'source': {source}")
         if username in RESERVED_USERS:
-            raise self.server.error(f"Invalid Request for user {username}")
+            raise ServerError(f"Invalid Request for user {username}")
         user_info: UserInfo
         is_local_user = source == "moonraker"
         need_create = new_user_request
         if source == "ldap":
             if new_user_request:
-                raise self.server.error("Invalid Request to create new LDAP User")
+                raise ServerError("Invalid Request to create new LDAP User")
             if self.ldap is None:
-                raise self.server.error(
+                raise ServerError(
                     "LDAP authentication not available", 401
                 )
             await self.ldap.authenticate_ldap_user(username, password)
             need_create = username not in self.users
         if need_create:
             if username in self.users:
-                raise self.server.error(f"User {username} already exists")
+                raise ServerError(f"User {username} already exists")
             if is_local_user:
                 # only generate a hashed password when local authentication
                 # is required
@@ -570,11 +566,11 @@ class Authorization:
             await self._sync_user(username)
         else:
             if username not in self.users:
-                raise self.server.error(f"Unregistered User: {username}")
+                raise ServerError(f"Unregistered User: {username}")
             user_info = self.users[username]
             auth_src = user_info.source
             if auth_src != source:
-                raise self.server.error(
+                raise ServerError(
                     f"Moonraker cannot authenticate user '{username}', must "
                     f"specify source '{auth_src}'", 401
                 )
@@ -584,7 +580,7 @@ class Authorization:
                 hashed_pass = hashlib.pbkdf2_hmac(
                     'sha256', password.encode(), salt, HASH_ITER).hex()
                 if not hmac.compare_digest(hashed_pass, user_info.password):
-                    raise self.server.error("Invalid Password")
+                    raise ServerError("Invalid Password")
         jwt_secret_hex: Optional[str] = user_info.jwt_secret
         if jwt_secret_hex is None:
             private_key = Signer()
@@ -626,13 +622,13 @@ class Authorization:
         if current_user is not None:
             curname = current_user.username
             if curname == username:
-                raise self.server.error(f"Cannot delete logged in user {curname}")
+                raise ServerError(f"Cannot delete logged in user {curname}")
         if username in RESERVED_USERS:
-            raise self.server.error(
+            raise ServerError(
                 f"Invalid Request for reserved user {username}")
         user_info: Optional[UserInfo] = self.users.get(username)
         if user_info is None:
-            raise self.server.error(f"No registered user: {username}")
+            raise ServerError(f"No registered user: {username}")
         if user_info.jwk_id is not None:
             self.public_jwks.pop(user_info.jwk_id, None)
         del self.users[username]
@@ -683,10 +679,10 @@ class Authorization:
 
         # verify header
         if header.get('typ') != "JWT" or header.get('alg') != "EdDSA":
-            raise self.server.error("Invalid JWT header")
+            raise InvalidCredentialError("Invalid JWT header")
         jwk_id: Optional[str] = header.get('kid')
         if jwk_id not in self.public_jwks:
-            raise self.server.error("Invalid key ID")
+            raise InvalidCredentialError("Invalid key ID")
 
         # validate signature
         public_key = self._public_key_from_jwk(self.public_jwks[jwk_id])
@@ -698,15 +694,15 @@ class Authorization:
 
         # validate claims
         if user_info is None:
-            raise self.server.error(f"Unknown user {user_name}", 401)
+            raise InvalidCredentialError(f"Unknown user {user_name}", 401)
         if payload['token_type'] != token_type:
-            raise self.server.error(
+            raise InvalidCredentialError(
                 f"JWT Token type mismatch: Expected {token_type}, "
                 f"Recd: {payload['token_type']}", 401)
         if payload['iss'] != self.issuer:
-            raise self.server.error("Invalid JWT Issuer", 401)
+            raise InvalidCredentialError("Invalid JWT Issuer", 401)
         if payload['aud'] != "Moonraker":
-            raise self.server.error("Invalid JWT Audience", 401)
+            raise InvalidCredentialError("Invalid JWT Audience", 401)
         if payload['exp'] < int(time.time()):
             raise JWTExpiredError("JWT Expired", 401)
 
@@ -716,9 +712,9 @@ class Authorization:
         try:
             user_info = self.decode_jwt(token)
         except Exception as e:
-            if isinstance(e, self.server.error):
+            if isinstance(e, ServerError):
                 raise
-            raise self.server.error(
+            raise InvalidCredentialError(
                 f"Failed to decode JWT: {e}", 401
             ) from e
         return user_info
@@ -731,7 +727,7 @@ class Authorization:
             return None
         if hmac.compare_digest(api_key, self.api_key):
             return self.users[API_USER]
-        raise self.server.error("Invalid API Key", 401)
+        raise InvalidCredentialError("Invalid API Key", 401)
 
     def is_api_key_enabled(self) -> bool:
         return self.enable_api_key
@@ -740,7 +736,7 @@ class Authorization:
         try:
             key = Signer(bytes.fromhex(secret))
         except Exception:
-            raise self.server.error(
+            raise ServerError(
                 "Error decoding private key, user data may"
                 " be corrupt", 500) from None
         return key
@@ -756,11 +752,11 @@ class Authorization:
 
     def _public_key_from_jwk(self, jwk: Dict[str, Any]) -> Verifier:
         if jwk.get('kty') != "OKP":
-            raise self.server.error("Not an Octet Key Pair")
+            raise ServerError("Not an Octet Key Pair")
         if jwk.get('crv') != "Ed25519":
-            raise self.server.error("Invalid Curve")
+            raise ServerError("Invalid Curve")
         if 'x' not in jwk:
-            raise self.server.error("No 'x' argument in jwk")
+            raise ServerError("No 'x' argument in jwk")
         key = base64url_decode(jwk['x'])
         return Verifier(key.hex().encode())
 
@@ -879,13 +875,13 @@ class Authorization:
             # false when the proxy address is not set.  This check is
             # kept to satisfy the type checker AND to avoid issues
             # if the behavior of IPInfo.is_proxied is changed.
-            raise HTTPError(401, "Invalid Proxy IP address")
+            raise ServerError("Invalid Proxy IP address", 401)
         if proxy_ip in self.trusted_proxies:
             return
         if await self._check_authorized_ip(proxy_ip):
             self.trusted_proxies.append(proxy_ip)
             return
-        raise HTTPError(401, f"Proxy address {proxy_ip} not trusted")
+        raise ServerError(f"Proxy address {proxy_ip} not trusted", 401)
 
     async def authenticate_request(
         self, request: HTTPServerRequest, ip_info: IPInfo, auth_required: bool = True
@@ -908,7 +904,9 @@ class Authorization:
                         "Expired access token detected for /access/refresh_jwt request."
                     )
                     return None
-            raise HTTPError(401, "JWT Decode Error") from e
+            elif not isinstance(e, InvalidCredentialError):
+                raise InvalidCredentialError("Error decoding JWT", 401) from e
+            raise
         if jwt_user is not None:
             return jwt_user
 
@@ -922,27 +920,21 @@ class Authorization:
         # Check API Key Header
         key = request.headers.get("X-Api-Key")
         if key:
-            try:
-                api_key_user = self.validate_api_key(key)
-            except self.server.error as e:
-                raise HTTPError(401, str(e)) from e
-            else:
-                if api_key_user is not None:
-                    return api_key_user
-
+            api_key_user = self.validate_api_key(key)
+            if api_key_user is not None:
+                return api_key_user
 
         # If the force_logins option is enabled and at least one user is created
         # then trusted user authentication is disabled
         if self.force_logins and len(self.users) > 1:
             if not auth_required:
                 return None
-            raise HTTPError(401, "Unauthorized, Force Logins Enabled")
-
+            raise ServerError("Unauthorized, Force Logins Enabled", 401)
         # Check if IP is trusted.  If this endpoint doesn't require authentication
         # then it is acceptable to return None
         try:
             trusted_user = await self._check_trusted_connection(ip_info)
-        except HTTPError:
+        except ServerError:
             if auth_required:
                 raise
             return None
@@ -951,7 +943,7 @@ class Authorization:
         elif not auth_required:
             return None
 
-        raise HTTPError(401, "Unauthorized")
+        raise ServerError("Unauthorized", 401)
 
     async def check_cors(self, origin: Optional[str]) -> bool:
         if origin is None or not self.cors_domains:

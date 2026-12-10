@@ -23,10 +23,8 @@ from tornado.routing import Rule, PathMatches, RuleRouter
 from tornado.http1connection import HTTP1Connection
 from tornado.httpserver import HTTPServer
 from tornado.log import access_log
-from ..utils import (
-    ServerError,
-    source_info
-)
+from ..utils import source_info
+from ..utils.exceptions import ServerError, CORSError
 from ..common import (
     JsonRPC,
     WebRequest,
@@ -69,6 +67,7 @@ if TYPE_CHECKING:
     from io import BufferedReader
     from .authorization import Authorization
     from .template import TemplateFactory, JinjaTemplate
+    from types import TracebackType
     MessageDelgate = Optional[HTTPMessageDelegate]
     APICallback = Callable[[WebRequest], Coroutine]
 
@@ -194,10 +193,10 @@ class InternalTransport(APITransport):
         rpc: JsonRPC = self.server.lookup_component("jsonrpc")
         method_info = rpc.get_method(method_name)
         if method_info is None:
-            raise self.server.error(f"No method {method_name} available")
+            raise ServerError(f"No method {method_name} available")
         req_type, api_definition = method_info
         if TransportType.INTERNAL not in api_definition.transports:
-            raise self.server.error(f"No method {method_name} available")
+            raise ServerError(f"No method {method_name} available")
         args = request_arguments or kwargs
         return await api_definition.request(args, req_type, self)
 
@@ -283,7 +282,7 @@ class MoonrakerApp:
             return item
         item = pathlib.Path(path).expanduser().resolve()
         if not item.exists():
-            raise self.server.error(
+            raise ServerError(
                 f"Invalid path for option '{option}', "
                 f"{path} does not exist"
             )
@@ -375,7 +374,7 @@ class MoonrakerApp:
         http_path = api_def.http_path
         if http_path in self.registered_base_handlers:
             if not is_remote:
-                raise self.server.error(
+                raise ServerError(
                     f"Local endpoint '{endpoint}' already registered"
                 )
             return
@@ -442,7 +441,7 @@ class MoonrakerApp:
         if not self.server.is_debug_enabled():
             return
         if not endpoint.startswith("/debug"):
-            raise self.server.error(
+            raise ServerError(
                 "Debug Endpoints must be registered in the '/debug' path"
             )
         self.register_endpoint(
@@ -516,10 +515,9 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
             origin = urllib.parse.urlsplit(origin).netloc.lower()
             if origin != host:
                 logging.debug(
-                    f"Origin mismatch detected: origin = {origin}, "
-                    f"host = {host}"
+                    f"Origin mismatch detected: origin = {origin}, host = {host}"
                 )
-                raise tornado.web.HTTPError(403, "Cross Origin Requests Forbidden")
+                raise CORSError("Cross Origin Requests Forbidden", 403)
 
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
@@ -567,6 +565,29 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
                 traceback.format_exception(*kwargs['exc_info']))
         self.set_header("Content-Type", "application/json; charset=UTF-8")
         self.finish(jsonw.dumps({'error': err}))
+
+    def _handle_request_exception(self, e: BaseException) -> None:
+        if isinstance(e, ServerError):
+            err = tornado.web.HTTPError(e.status_code, str(e))
+            err.__cause__ = e
+            e = err
+        return super()._handle_request_exception(e)
+
+    def log_exception(
+        self,
+        typ: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None
+    ) -> None:
+        # debug log the traceback of the exception arose from a ServerError
+        if value and isinstance(value, ServerError):
+            logging.debug(
+                "HTTP Request Error",
+                exc_info=(typ, value, tb)  # type: ignore
+            )
+        else:
+            super().log_exception(typ, value, tb)
+
 
 # Due to the way Python treats multiple inheritance its best
 # to create a separate authorized handler for serving files
@@ -700,15 +721,9 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         transport = self.get_associated_websocket()
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
-        try:
-            result = await self.api_defintion.request(
-                args, req_type, transport, self._ip_info, self.current_user
-            )
-        except ServerError as e:
-            if self.server.is_verbose_enabled():
-                logging.exception("API Request Failure")
-            raise tornado.web.HTTPError(
-                e.status_code, reason=str(e)) from e
+        result = await self.api_defintion.request(
+            args, req_type, transport, self._ip_info, self.current_user
+        )
         if self.wrap_result:
             result = {'result': result}
         self._log_debug(f"HTTP Response::{req}", result)
@@ -742,9 +757,9 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
     ) -> None:
         if self.current_user is None and api_def.auth_required:
-            raise self.server.error("Unauthorized", 401)
+            raise ServerError("Unauthorized", 401)
         if api_def.endpoint == "objects/subscribe":
-            raise self.server.error(
+            raise ServerError(
                 "Subscriptions not available for HTTP transport", 404
             )
 
@@ -786,10 +801,7 @@ class FileRequestHandler(AuthorizedFileHandler):
         path = url_unescape(path, plus=False)
         file_manager: FileManager
         file_manager = self.server.lookup_component('file_manager')
-        try:
-            filename = await file_manager.delete_file(path)
-        except self.server.error as e:
-            raise tornado.web.HTTPError(e.status_code, str(e))
+        filename = await file_manager.delete_file(path)
         self.set_header("Content-Type", "application/json; charset=UTF-8")
         self.finish(jsonw.dumps({'result': filename}))
 
@@ -804,11 +816,7 @@ class FileRequestHandler(AuthorizedFileHandler):
             return
         file_manager: FileManager
         file_manager = self.server.lookup_component('file_manager')
-        try:
-            file_manager.check_reserved_path(self.absolute_path, False)
-        except self.server.error as e:
-            raise tornado.web.HTTPError(e.status_code, str(e))
-
+        file_manager.check_reserved_path(self.absolute_path, False)
         self.modified = self.get_modified_time()
         self.set_headers()
 
@@ -1017,11 +1025,7 @@ class FileUploadHandler(AuthorizedRequestHandler):
         form_args["current_user"] = self.current_user
         logging.debug(debug_msg)
         logging.info(f"Processing Uploaded File: {mp_fname}")
-        try:
-            result = await self.file_manager.finalize_upload(form_args)
-        except ServerError as e:
-            raise tornado.web.HTTPError(
-                e.status_code, str(e))
+        result = await self.file_manager.finalize_upload(form_args)
         # Return 201 and add the Location Header
         item: Dict[str, Any] = result.get('item', {})
         root: Optional[str] = item.get('root', None)
@@ -1112,7 +1116,7 @@ class WelcomeHandler(tornado.web.RequestHandler):
         auth: Authorization = self.server.lookup_component("authorization")
         try:
             await auth.authenticate_request(self.request, self._ip_info)
-        except tornado.web.HTTPError:
+        except ServerError:
             authorized = False
         else:
             authorized = True

@@ -9,10 +9,19 @@ from typing import Any
 
 class ServerError(Exception):
     def __init__(self, message: str, status_code: int = 400) -> None:
-        Exception.__init__(self, message)
+        super().__init__(message)
         self.status_code = status_code
 
 class AgentError(ServerError):
     def __init__(self, message: str, error_data: Any) -> None:
-        ServerError.__init__(self, message, 424)
+        super().__init__(message, 424)
         self.error_data = error_data
+
+class InvalidCredentialError(ServerError):
+    pass
+
+class JWTExpiredError(InvalidCredentialError):
+    pass
+
+class CORSError(ServerError):
+    pass
