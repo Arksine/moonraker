@@ -33,7 +33,7 @@ from ..common import (
     TransportType,
     RequestType,
     KlippyState,
-    IPInfo
+    ConnInfo
 )
 from ..utils import json_wrapper as jsonw
 from streaming_form_data import StreamingFormDataParser, ParseFailedException
@@ -169,14 +169,14 @@ class PrimaryRouter(MutableRouter):
         username = "No User"
         if user is not None:
             username = user.username
-        ip_info = getattr(handler, "ip_info", None)
-        if ip_info is None:
-            ip_info = IPInfo.from_request(handler)
-        if ip_info.is_proxied:
-            proxy_ip = ip_info.proxy_addr
-            summary = f"{req.method} {req.uri} ({ip_info.address} via {proxy_ip})"
+        conn_info = getattr(handler, "conn_info", None)
+        if conn_info is None:
+            conn_info = ConnInfo.from_request(handler)
+        if conn_info.is_proxied:
+            proxy_ip = conn_info.proxy_addr
+            summary = f"{req.method} {req.uri} ({conn_info.address} via {proxy_ip})"
         else:
-            summary = f"{req.method} {req.uri} ({ip_info.address})"
+            summary = f"{req.method} {req.uri} ({conn_info.address})"
         log_method(
             f"{status_code} {summary} [{username}] {request_time:.2f}ms"
         )
@@ -476,19 +476,18 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
         self.cors_enabled = False
-        self._ip_info = IPInfo.from_request(self)
+        self._conn_info = ConnInfo.from_request(self)
 
     @property
     def need_auth(self) -> bool:
         return True
 
     @property
-    def ip_info(self) -> IPInfo:
-        return self._ip_info
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     def _set_cors_headers(self) -> None:
-        request = self.request
-        origin: Optional[str] = request.headers.get("Origin")
+        origin: Optional[str] = self._conn_info.origin
         if origin is None:
             return
         self.set_header("Access-Control-Allow-Origin", origin)
@@ -509,30 +508,23 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
             if req_pvt_header == "true":
                 self.set_header("Access-Control-Allow-Private-Network", "true")
 
-    def _check_origin(self, origin: str | None) -> None:
-        if origin is not None:
-            host = self.request.headers.get("Host")
-            origin = urllib.parse.urlsplit(origin).netloc.lower()
-            if origin != host:
-                logging.debug(
-                    f"Origin mismatch detected: origin = {origin}, host = {host}"
-                )
-                raise CORSError("Cross Origin Requests Forbidden", 403)
-
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
             self._set_cors_headers()
 
     async def prepare(self) -> None:
         auth: Authorization = self.server.lookup_component('authorization')
-        origin: Optional[str] = self.request.headers.get("Origin")
-        self.cors_enabled = await auth.check_cors(origin)
-        if self.cors_enabled:
-            self._set_cors_headers()
-        else:
-            self._check_origin(origin)
+        if not self._conn_info.is_same_origin:
+            self.cors_enabled = await auth.check_cors(self._conn_info.origin)
+            if self.cors_enabled:
+                self._set_cors_headers()
+            else:
+                logging.debug(
+                    f"Origin mismatch detected.\n{self._conn_info}"
+                )
+                raise CORSError("Cross Origin Requests Forbidden", 403)
         self.current_user = await auth.authenticate_request(
-            self.request, self._ip_info, self.need_auth
+            self.request, self._conn_info, self.need_auth
         )
 
     def options(self, *args, **kwargs) -> None:
@@ -722,7 +714,7 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
         result = await self.api_defintion.request(
-            args, req_type, transport, self._ip_info, self.current_user
+            args, req_type, transport, self._conn_info, self.current_user
         )
         if self.wrap_result:
             result = {'result': result}
@@ -750,8 +742,8 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
         return self.current_user
 
     @property
-    def ip_info(self) -> IPInfo:
-        return self._ip_info
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
@@ -958,7 +950,7 @@ class FileUploadHandler(AuthorizedRequestHandler):
             await ret
         content_type: str = self.request.headers.get("Content-Type", "")
         logging.info(
-            f"Upload Request Received from {self._ip_info.address}\n"
+            f"Upload Request Received from {self._conn_info.address}\n"
             f"Content-Type: {content_type}"
         )
         fm: FileManager = self.server.lookup_component("file_manager")
@@ -1105,17 +1097,17 @@ class RedirectHandler(AuthorizedRequestHandler):
 class WelcomeHandler(tornado.web.RequestHandler):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
-        self._ip_info = IPInfo.from_request(self)
+        self._conn_info = ConnInfo.from_request(self)
 
     @property
-    def ip_info(self) -> IPInfo:
-        return self._ip_info
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     async def get(self) -> None:
         summary: List[str] = []
         auth: Authorization = self.server.lookup_component("authorization")
         try:
-            await auth.authenticate_request(self.request, self._ip_info)
+            await auth.authenticate_request(self.request, self._conn_info)
         except ServerError:
             authorized = False
         else:
@@ -1163,7 +1155,7 @@ class WelcomeHandler(tornado.web.RequestHandler):
         svc_info = machine.get_moonraker_service_info()
         sudo_req_msg = "<br/>".join(machine.sudo_request_messages)
         context: Dict[str, Any] = {
-            "remote_ip": self._ip_info.address,
+            "remote_ip": self._conn_info.address,
             "authorized": authorized,
             "cors_enabled": cors_enabled,
             "version": self.server.get_app_args()["software_version"],

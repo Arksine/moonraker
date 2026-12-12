@@ -36,16 +36,17 @@ from typing import (
 
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
-    from ..common import WebRequest, IPInfo
+    from ..common import WebRequest, ConnInfo
     from .websockets import WebsocketManager
     from .application import MoonrakerApp
     from tornado.httputil import HTTPServerRequest
     from .database import MoonrakerDatabase as DBComp
     from .database import DBProviderWrapper
     from .ldap import MoonrakerLDAP
+    from .machine import Machine
     IPAddr = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
     IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
-    OneshotToken = Tuple[IPInfo, Optional[UserInfo], asyncio.Handle]
+    OneshotToken = Tuple[ConnInfo, Optional[UserInfo], asyncio.Handle]
 
 # Helpers for base64url encoding and decoding
 def base64url_encode(data: bytes) -> bytes:
@@ -156,31 +157,36 @@ class Authorization:
         hi = self.server.get_host_info()
         self.issuer = f"http://{hi['hostname']}:{hi['port']}"
         self.public_jwks: Dict[str, Dict[str, Any]] = {}
-        self.trusted_users: Dict[IPInfo, Dict[str, Any]] = {}
+        self.trusted_users: Dict[ConnInfo, Dict[str, Any]] = {}
         self.trusted_proxies: List[IPAddr] = []
         self.last_proxy_clear_time: float = time.time()
         self.oneshot_tokens: Dict[str, OneshotToken] = {}
 
-        # Get allowed cors domains
+        # Get allowed hosts and cors domains
+        self.allowed_hosts: List[str] = []
         self.cors_domains: List[str] = []
-        for domain in config.getlist('cors_domains', []):
-            bad_match = re.search(r"^.+\.[^:]*\*", domain)
-            if bad_match is not None:
-                self.server.add_warning(
-                    f"[authorization]: Unsafe domain '{domain}' in option "
-                    f"'cors_domains'. Wildcards are not permitted in the"
-                    " top level domain."
-                )
-                continue
-            if domain.endswith("/"):
-                self.server.add_warning(
-                    f"[authorization]: Invalid domain '{domain}' in option "
-                    "'cors_domains'.  Domain's cannot contain a trailing "
-                    "slash."
-                )
-            else:
-                self.cors_domains.append(
-                    domain.replace(".", "\\.").replace("*", ".*"))
+        for option_name in ("cors_domains", "allowed_hosts"):
+            container = getattr(self, option_name)
+            for domain in config.getlist(option_name, []):
+                bad_match = re.search(r"^.+\.[^:]*\*", domain)
+                if bad_match is not None:
+                    self.server.add_warning(
+                        f"[authorization]: Unsafe domain '{domain}' in option "
+                        f"'{option_name}'. Wildcards are not permitted in the"
+                        " top level domain."
+                    )
+                    continue
+                if domain.endswith("/"):
+                    self.server.add_warning(
+                        f"[authorization]: Invalid domain '{domain}' in option "
+                        f"'{option_name}'.  Domain's cannot contain a trailing "
+                        "slash."
+                    )
+                else:
+                    container.append(
+                        domain.replace(".", "\\.").replace("*", ".*")
+                    )
+        self.strict_host_checking = len(self.allowed_hosts) > 0
 
         # Get Trusted Clients
         self.trusted_ips: List[IPAddr] = []
@@ -347,21 +353,21 @@ class Authorization:
         return self.api_key
 
     async def _handle_oneshot_request(self, web_request: WebRequest) -> str:
-        ip_info = web_request.get_ip_info()
-        assert ip_info.address is not None
+        conn_info = web_request.get_conn_info()
+        assert conn_info.address is not None
         user_info = web_request.get_current_user()
-        return self.get_oneshot_token(ip_info, user_info)
+        return self.get_oneshot_token(conn_info, user_info)
 
     async def _handle_login(self, web_request: WebRequest) -> Dict[str, Any]:
-        ip_info = web_request.get_ip_info()
-        ip = ip_info.address
-        if ip_info.is_proxied:
+        conn_info = web_request.get_conn_info()
+        ip = conn_info.address
+        if conn_info.is_proxied:
             # If the request is proxied only use the IP supplied by
             # X-Headers if the proxy is trusted
             try:
-                await self._check_trusted_proxy(ip_info)
+                await self._check_trusted_proxy(conn_info)
             except ServerError:
-                ip = ip_info.proxy_addr
+                ip = conn_info.proxy_addr
         if ip is None:
             # Fall back to a dummy address if no IP is detected
             ip = ipaddress.ip_address("0.0.0.0")
@@ -413,14 +419,18 @@ class Authorization:
         login_req = self.force_logins and len(self.users) > 1
         request_trusted: Optional[bool] = None
         user = web_request.get_current_user()
-        ip_info = web_request.get_ip_info()
-        if user is not None and user.username == TRUSTED_USER:
+        conn_info = web_request.get_conn_info()
+        if (
+            (user is not None and user.username == TRUSTED_USER)
+            or conn_info in self.trusted_users
+        ):
             request_trusted = True
-        elif ip_info.address is not None:
-            request_trusted = await self._check_authorized_ip(ip_info.address)
-            if request_trusted and ip_info.is_proxied:
+        elif conn_info.address is not None:
+            request_trusted = await self._check_authorized_ip(conn_info.address)
+            if request_trusted:
                 try:
-                    await self._check_trusted_proxy(ip_info)
+                    await self._check_trusted_proxy(conn_info)
+                    await self._check_host_authorized(conn_info)
                 except ServerError:
                     request_trusted = False
         return {
@@ -762,11 +772,11 @@ class Authorization:
 
     def _prune_conn_handler(self, eventtime: float) -> float:
         cur_time = time.time()
-        for ip_info, user_info in list(self.trusted_users.items()):
+        for conn_info, user_info in list(self.trusted_users.items()):
             exp_time: float = user_info['expires_at']
             if cur_time >= exp_time:
-                self.trusted_users.pop(ip_info, None)
-                logging.info(f"Trusted Connection Expired, IP: {ip_info.address}")
+                self.trusted_users.pop(conn_info, None)
+                logging.info(f"Trusted Connection Expired, IP: {conn_info.address}")
         for ip, fqdn_info in list(self.fqdn_cache.items()):
             exp_time = fqdn_info["expires_at"]
             if cur_time >= exp_time:
@@ -782,12 +792,12 @@ class Authorization:
     def _oneshot_token_expire_handler(self, token):
         self.oneshot_tokens.pop(token, None)
 
-    def get_oneshot_token(self, ip_info: IPInfo, user: Optional[UserInfo]) -> str:
+    def get_oneshot_token(self, conn_info: ConnInfo, user: Optional[UserInfo]) -> str:
         token = base64.b32encode(os.urandom(20)).decode()
         event_loop = self.server.get_event_loop()
         hdl = event_loop.delay_callback(
             ONESHOT_TIMEOUT, self._oneshot_token_expire_handler, token)
-        self.oneshot_tokens[token] = (ip_info, user, hdl)
+        self.oneshot_tokens[token] = (conn_info, user, hdl)
         return token
 
     def _check_json_web_token(self, request: HTTPServerRequest) -> Optional[UserInfo]:
@@ -832,30 +842,35 @@ class Authorization:
             return fqdn in self.trusted_domains
         return False
 
-    async def _check_trusted_connection(self, ip_info: IPInfo) -> Optional[UserInfo]:
-        if ip_info.address is not None:
+    async def _check_trusted_connection(
+        self, conn_info: ConnInfo
+    ) -> Optional[UserInfo]:
+        if conn_info.address is not None:
             curtime = time.time()
             exp_time = curtime + TRUSTED_CONNECTION_TIMEOUT
-            if ip_info in self.trusted_users:
-                self.trusted_users[ip_info]["expires_at"] = exp_time
-                return self.trusted_users[ip_info]["user"]
-            elif await self._check_authorized_ip(ip_info.address):
-                await self._check_trusted_proxy(ip_info)
-                logging.info(f"Trusted Connection Detected, IP: {ip_info.address}")
-                self.trusted_users[ip_info] = {
+            if conn_info in self.trusted_users:
+                self.trusted_users[conn_info]["expires_at"] = exp_time
+                return self.trusted_users[conn_info]["user"]
+            elif await self._check_authorized_ip(conn_info.address):
+                await self._check_trusted_proxy(conn_info)
+                await self._check_host_authorized(conn_info)
+                logging.info(f"Trusted Connection Detected\n{conn_info}")
+                self.trusted_users[conn_info] = {
                     "user": UserInfo(TRUSTED_USER, "", curtime),
                     "expires_at": exp_time
                 }
-                return self.trusted_users[ip_info]["user"]
+                return self.trusted_users[conn_info]["user"]
         return None
 
-    def _check_oneshot_token(self, token: str, ip_info: IPInfo) -> Optional[UserInfo]:
+    def _check_oneshot_token(
+        self, token: str, conn_info: ConnInfo
+    ) -> Optional[UserInfo]:
         if token in self.oneshot_tokens:
-            token_ip_info, user, hdl = self.oneshot_tokens.pop(token)
+            token_conn_info, user, hdl = self.oneshot_tokens.pop(token)
             hdl.cancel()
-            if ip_info != token_ip_info:
-                logging.info(f"Oneshot Token IP Mismatch: expected {token_ip_info}"
-                             f", Recd: {ip_info}")
+            if conn_info != token_conn_info:
+                logging.info(f"Oneshot Token IP Mismatch: expected {token_conn_info}"
+                             f", Recd: {conn_info}")
                 return None
             return user
         else:
@@ -866,10 +881,10 @@ class Authorization:
             return False
         return self.failed_logins.get(ip_addr, 0) >= self.max_logins
 
-    async def _check_trusted_proxy(self, ip_info: IPInfo) -> None:
-        if not ip_info.is_proxied or ip_info.address == ip_info.proxy_addr:
+    async def _check_trusted_proxy(self, conn_info: ConnInfo) -> None:
+        if not conn_info.is_proxied or conn_info.address == conn_info.proxy_addr:
             return
-        proxy_ip = ip_info.proxy_addr
+        proxy_ip = conn_info.proxy_addr
         if proxy_ip is None:
             # This shouldn't be reachable as IPInfo.is_proxied returns
             # false when the proxy address is not set.  This check is
@@ -883,9 +898,75 @@ class Authorization:
             return
         raise ServerError(f"Proxy address {proxy_ip} not trusted", 401)
 
+    async def _check_host_authorized(self, conn_info: ConnInfo) -> None:
+        if (
+            self.strict_host_checking or
+            conn_info.host is None or
+            not conn_info.is_same_origin
+        ):
+            # We only need to check same-origin requests for DNS rebinding,
+            # CORS handles unauthorized Origins.
+            return
+        logging.debug("Performing default Host header validation")
+        if not self.allowed_hosts:
+            # Populate default allowed hosts.  This includes localhost
+            # addresses, the machine's host name with a reserved private TLD,
+            # and all bound IP addresses excluding link local addresses
+            domains: list[str] = [
+                rf"{socket.gethostname()}(?:\.(?:internal|local))?",
+                "localhost", "127.0.0.1", "[::1]"
+            ]
+            machine: Machine = self.server.lookup_component("machine")
+            sys_info = machine.get_system_info()
+            iface: Dict[str, Any]
+            for iface in sys_info["network"].values():
+                addresses: List[Dict[str, Any]] = iface["ip_addresses"]
+                for addr_info in addresses:
+                    if addr_info["is_link_local"]:
+                        continue
+                    addr = addr_info["address"]
+                    if addr_info["family"] == "ipv6":
+                        addr = rf"\[{addr}\]"
+                    domains.append(addr)
+            self.allowed_hosts = [
+                rf"{domain}(?::\d+)?" for domain in domains
+            ]
+            logging.debug(
+                "Default Allowed Host Patterns:\n"
+                f"{chr(10).join(self.allowed_hosts)}"
+            )
+        if self._try_match_site(conn_info.host, self.allowed_hosts):
+            return
+        # We know that the origin header matches the host, if the
+        # origin matches a specified cors domain then we can conclude
+        # that the domain is safe
+        origin = conn_info.origin or conn_info.host_to_url()
+        if self._try_match_site(origin, self.cors_domains):
+            return
+        if await self._try_match_site_ip(conn_info.host):
+            return
+        hostname, _, _ = conn_info.host.partition(":")
+        if hostname in self.trusted_domains:
+            return
+        raise ServerError("Unauthorized Host domain", 401)
+
     async def authenticate_request(
-        self, request: HTTPServerRequest, ip_info: IPInfo, auth_required: bool = True
+        self,
+        request: HTTPServerRequest,
+        conn_info: ConnInfo,
+        auth_required: bool = True
     ) -> Optional[UserInfo]:
+        # If the allowed_hosts option is specified forbid any request
+        # that either omits the Host header or includes a domain that
+        # does not match a specified pattern
+        if self.strict_host_checking:
+            logging.debug("Performing strict Host header validation.")
+            if (
+                conn_info.host is None or
+                not self._try_match_site(conn_info.host, self.allowed_hosts)
+            ):
+                raise ServerError("Host is forbidden", 403)
+
         if request.method == "OPTIONS":
             return None
 
@@ -913,7 +994,7 @@ class Authorization:
         # Check oneshot access token
         ost: Optional[List[bytes]] = request.arguments.get('token', None)
         if ost is not None:
-            ost_user = self._check_oneshot_token(ost[-1].decode(), ip_info)
+            ost_user = self._check_oneshot_token(ost[-1].decode(), conn_info)
             if ost_user is not None:
                 return ost_user
 
@@ -933,7 +1014,7 @@ class Authorization:
         # Check if IP is trusted.  If this endpoint doesn't require authentication
         # then it is acceptable to return None
         try:
-            trusted_user = await self._check_trusted_connection(ip_info)
+            trusted_user = await self._check_trusted_connection(conn_info)
         except ServerError:
             if auth_required:
                 raise
@@ -945,34 +1026,48 @@ class Authorization:
 
         raise ServerError("Unauthorized", 401)
 
+    def _try_match_site(self, site: str, patterns: List[str]) -> bool:
+        for pattern in patterns:
+            match = re.match(pattern, site)
+            if match is not None:
+                if match.group() == site:
+                    logging.debug(
+                        f"Site pattern matched.  Site: {site} Pattern: {pattern}"
+                    )
+                    return True
+                else:
+                    logging.debug(
+                        f"Partial site pattern match. Site: {site} Pattern: {pattern}"
+                    )
+        return False
+
+    async def _try_match_site_ip(self, site: str) -> bool:
+        match = re.search(
+            r"^(?:https?://)?(\[.+?\]|[0-9.]+)", site
+        )
+        if match is not None:
+            ip = match.group(1).strip("[]")
+            try:
+                ipaddr = ipaddress.ip_address(ip)
+            except ValueError:
+                pass
+            else:
+                if await self._check_authorized_ip(ipaddr):
+                    logging.debug(f"Site matched trusted IP: {ip}")
+                    return True
+        return False
+
     async def check_cors(self, origin: Optional[str]) -> bool:
         if origin is None or not self.cors_domains:
             return False
-        for regex in self.cors_domains:
-            match = re.match(regex, origin)
-            if match is not None:
-                if match.group() == origin:
-                    logging.debug(f"CORS Pattern Matched, origin: {origin} "
-                                  f" | pattern: {regex}")
-                    return True
-                else:
-                    logging.debug(f"Partial Cors Match: {match.group()}")
-        else:
-            # Check to see if the origin contains an IP that matches a
-            # current trusted connection
-            match = re.search(r"^https?://([^/:]+)", origin)
-            if match is not None:
-                ip = match.group(1)
-                try:
-                    ipaddr = ipaddress.ip_address(ip)
-                except ValueError:
-                    pass
-                else:
-                    if await self._check_authorized_ip(ipaddr):
-                        logging.debug(f"Cors request matched trusted IP: {ip}")
-                        return True
-            logging.debug(f"No CORS match for origin: {origin}\n"
-                          f"Patterns: {self.cors_domains}")
+        logging.debug(f"Checking for allowed CORS origin: {origin}")
+        if self._try_match_site(origin, self.cors_domains):
+            return True
+        if await self._try_match_site_ip(origin):
+            return True
+        logging.debug(
+            f"No CORS match for origin: {origin}\nPatterns: {self.cors_domains}"
+        )
         return False
 
     def cors_enabled(self) -> bool:

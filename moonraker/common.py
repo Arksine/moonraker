@@ -12,6 +12,7 @@ import re
 import inspect
 import dataclasses
 import time
+import urllib.parse
 from enum import Enum, Flag, auto
 from abc import ABCMeta, abstractmethod
 from .utils import Sentinel, parse_ip_address
@@ -181,16 +182,95 @@ class RenderableTemplate(metaclass=ABCMeta):
         ...
 
 @dataclasses.dataclass(frozen=True)
-class IPInfo:
+class ConnInfo:
     address: IPAddress | None
     proxy_addr: IPAddress | None
+    protocol: str = "http"
+    origin: str | None = None
+    host: str | None = None
+    sec_fetch_site: str | None = None
+
+    def __eq__(self, value: object) -> bool:
+        if not isinstance(value, ConnInfo):
+            return False
+        # Browsers don't send the Origin header for same-origin
+        # GET and HEAD requests.  These connections need to be
+        # equivalent for trusted client matching to work.  The
+        # origin should be compared for cross-origin requests.
+        # The Sec-Fetch-Site header is never compared as it isn't
+        # consistently sent on Chromium based browsers.
+        return (
+            self.address == value.address and
+            self.proxy_addr == value.proxy_addr and
+            (self.is_same_origin or self.origin == value.origin) and
+            self.protocol == value.protocol and
+            self.host == value.host
+        )
+
+    def __hash__(self) -> int:
+        # Same situation as __eq__(), the hash should omit the
+        # origin for same origin requests and always omit
+        # sec_fetch_site
+        if self.is_same_origin:
+            return hash((
+                self.address, self.proxy_addr, self.protocol, self.host
+            ))
+        return hash((
+            self.address, self.proxy_addr, self.origin, self.protocol, self.host
+        ))
+
+    def __str__(self) -> str:
+        return (
+            "ConnInfo:\n"
+            f"Client IP Address = {self.address}\n"
+            f"Proxy IP Address = {self.proxy_addr}\n"
+            f"Protocol = {self.protocol}\n"
+            f"Origin Header = {self.origin}\n"
+            f"Host Header = {self.host}\n"
+            f"Sec-Fetch-Site Header = {self.sec_fetch_site}"
+        )
 
     @property
     def is_proxied(self) -> bool:
         return self.proxy_addr is not None
 
+    @property
+    def is_same_origin(self) -> bool:
+        if self.sec_fetch_site is None:
+            # Sec-Fetch-Site header not provided.  This request
+            # comes from an older browser or a non-browser application.
+            # Compare origin with host and return True if the Origin
+            # header is omitted.
+            return self._compare_origin_to_host()
+        elif self.sec_fetch_site in ("same-origin", "none"):
+            # Header indicates that the origin is the same or the
+            # request comes from direct navigation
+            return True
+        else:
+            # Sec-Fetch-Site == cross-site or same-site
+            # The Origin header MUST be provided, in this instance
+            # we return False if it is not
+            return self._compare_origin_to_host(default=False)
+
+    def host_to_url(self) -> str:
+        if self.host is None:
+            return ""
+        return f"{self.protocol}://{self.host}"
+
+    def _compare_origin_to_host(self, default: bool = True) -> bool:
+        '''
+        Returns True when the domain and port of the url in the
+        Origin header matches the value in the Host header.  When
+        the Origin header is not provided return the default value
+        selected by the caller.
+        '''
+        if self.origin is not None:
+            origin = urllib.parse.urlsplit(self.origin).netloc.lower()
+            return origin == self.host
+        return default
+
     @classmethod
-    def from_request(cls, request_hdlr: RequestHandler) -> IPInfo:
+    def from_request(cls, request_hdlr: RequestHandler) -> ConnInfo:
         request = request_hdlr.request
         use_xheaders: bool = request_hdlr.settings["use_xheaders"]
         remote_ip = parse_ip_address(request.remote_ip)
@@ -210,7 +290,11 @@ class IPInfo:
             if x_ip_addr is not None:
                 proxy_ip = remote_ip
                 remote_ip = x_ip_addr
-        return cls(remote_ip, proxy_ip)
+        proto = request.protocol
+        origin = request.headers.get("Origin")
+        host = request.headers.get("Host")
+        sec_fetch_site = request.headers.get("Sec-Fetch-Site")
+        return cls(remote_ip, proxy_ip, proto, origin, host, sec_fetch_site)
 
 
 @dataclasses.dataclass
@@ -258,11 +342,11 @@ class APIDefinition:
         args: Dict[str, Any],
         request_type: RequestType,
         transport: Optional[APITransport] = None,
-        ip_info: Optional[IPInfo] = None,
+        conn_info: Optional[ConnInfo] = None,
         user: Optional[UserInfo] = None
     ) -> Coroutine:
         return self.callback(
-            WebRequest(self.endpoint, args, request_type, transport, ip_info, user)
+            WebRequest(self.endpoint, args, request_type, transport, conn_info, user)
         )
 
     @property
@@ -352,8 +436,8 @@ class APITransport:
         return None
 
     @property
-    def ip_info(self) -> IPInfo:
-        return IPInfo(None, None)
+    def conn_info(self) -> ConnInfo:
+        return ConnInfo(None, None)
 
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
@@ -565,16 +649,16 @@ class WebRequest:
         args: Dict[str, Any],
         request_type: RequestType = RequestType(0),
         transport: Optional[APITransport] = None,
-        ip_info: Optional[IPInfo] = None,
+        conn_info: Optional[ConnInfo] = None,
         user: Optional[UserInfo] = None
     ) -> None:
         self.endpoint = endpoint
         self.args = args
         self.transport = transport
         self.request_type = request_type
-        if ip_info is None:
-            ip_info = IPInfo(None, None)
-        self.ip_info = ip_info
+        if conn_info is None:
+            conn_info = ConnInfo(None, None)
+        self.conn_info = conn_info
         self.current_user = user
 
     def get_endpoint(self) -> str:
@@ -597,8 +681,8 @@ class WebRequest:
             return self.transport
         return None
 
-    def get_ip_info(self) -> IPInfo:
-        return self.ip_info
+    def get_conn_info(self) -> ConnInfo:
+        return self.conn_info
 
     def get_current_user(self) -> Optional[UserInfo]:
         return self.current_user
@@ -875,7 +959,7 @@ class JsonRPC:
         try:
             transport.screen_rpc_request(api_definition, request_type, params)
             result = await api_definition.request(
-                params, request_type, transport, transport.ip_info,
+                params, request_type, transport, transport.conn_info,
                 transport.user_info
             )
         except TypeError as e:
