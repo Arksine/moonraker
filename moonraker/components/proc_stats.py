@@ -30,13 +30,15 @@ from typing import (
     Dict,
 )
 if TYPE_CHECKING:
+    from ..server import Server
     from ..confighelper import ConfigHelper
     from ..common import WebRequest
     from .websockets import WebsocketManager
     STAT_CALLBACK = Callable[[int], Optional[Awaitable]]
 
 VC_GEN_CMD_FILE = "/usr/bin/vcgencmd"
-VCIO_PATH = "/dev/vcio"
+VCIO_LEGACY_PATH = "/dev/vcio"
+VCIO_GENCMD_PATH = "/dev/vcio_gencmd"
 STATM_FILE_PATH = "/proc/self/smaps_rollup"
 NET_DEV_PATH = "/proc/net/dev"
 TEMPERATURE_PATH = "/sys/class/thermal/thermal_zone0/temp"
@@ -72,14 +74,7 @@ class ProcStats:
         self.watchdog = Watchdog(self)
         self.stat_update_timer = self.event_loop.register_timer(
             self._handle_stat_update)
-        self.vcgencmd: Optional[VCGenCmd] = None
-        if os.path.exists(VC_GEN_CMD_FILE) and os.path.exists(VCIO_PATH):
-            logging.info("Detected 'vcgencmd', throttle checking enabled")
-            self.vcgencmd = VCGenCmd()
-            self.server.register_notification("proc_stats:cpu_throttled")
-        else:
-            logging.info("Unable to find 'vcgencmd', throttle checking "
-                         "disabled")
+        self.vcgencmd: Optional[VCGenCmd] = VCGenCmd.detect(self.server)
         self.temp_file = pathlib.Path(self._get_cpu_thermal_file())
         self.smaps = pathlib.Path(STATM_FILE_PATH)
         self.netdev_file = pathlib.Path(NET_DEV_PATH)
@@ -376,15 +371,17 @@ class VCGenCmd:
     MAX_STRING_SIZE = 1024
     GET_RESULT_CMD = 0x00030080
     UINT_SIZE = struct.calcsize("@I")
-    def __init__(self) -> None:
+    def __init__(self, vcio_path: str) -> None:
+        self.vcio_path = vcio_path
         self.cmd_struct = struct.Struct(f"@6I{self.MAX_STRING_SIZE}sI")
         self.cmd_buf = bytearray(self.cmd_struct.size)
         self.mailbox_req = ioctl_macros.IOWR(100, 0, "c_char_p")
         self.err_logged: bool = False
 
     def run(self, cmd: str = "get_throttled") -> str:
+        fd = -1
         try:
-            fd = os.open(VCIO_PATH, os.O_RDWR)
+            fd = os.open(self.vcio_path, os.O_RDWR)
             self.cmd_struct.pack_into(
                 self.cmd_buf, 0,
                 self.cmd_struct.size,
@@ -403,16 +400,38 @@ class VCGenCmd:
                 self.err_logged = True
             return ""
         finally:
-            os.close(fd)
+            if fd > 0:
+                os.close(fd)
         result = self.cmd_struct.unpack_from(self.cmd_buf)
         ret: int = result[5]
         if ret:
-            logging.info(f"vcgencmd returned {ret}")
+            logging.info(f"VCGenCmd returned {ret}")
         resp: bytes = result[6]
         null_index = resp.find(b'\x00')
         if null_index <= 0:
             return ""
         return resp[:null_index].decode()
+
+    @classmethod
+    def detect(cls, server: Server) -> VCGenCmd | None:
+        for path in (VCIO_GENCMD_PATH, VCIO_LEGACY_PATH):
+            if not os.path.exists(path):
+                continue
+            fd = -1
+            try:
+                fd = os.open(path, os.O_RDWR)
+            except Exception:
+                logging.debug(f"Failed to open VCIO device at {path}", exc_info=True)
+                continue
+            else:
+                logging.info(f"VCIO detected at {path}, throttle checking enabled.")
+                server.register_notification("proc_stats:cpu_throttled")
+                return cls(path)
+            finally:
+                if fd > 0:
+                    os.close(fd)
+        logging.info("VCIO not available, throttle checking disabled")
+        return None
 
 def load_component(config: ConfigHelper) -> ProcStats:
     return ProcStats(config)
