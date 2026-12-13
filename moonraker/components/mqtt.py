@@ -43,10 +43,10 @@ from typing import (
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
     from ..common import JsonRPC, APIDefinition
-    from ..eventloop import FlexTimer
+    from ..eventloop import FlexTimer, FlexCallback
     from .klippy_apis import KlippyAPI
+    from .klippy_connection import KlippyConnection
     from paho.mqtt.properties import Properties
-    FlexCallback = Callable[[bytes], Optional[Coroutine]]
     RPCCallback = Callable[..., Coroutine]
 
 PAHO_MQTT_VERSION = tuple([int(p) for p in paho.mqtt.__version__.split(".")])
@@ -485,6 +485,7 @@ class MQTTClient(APITransport):
             payload = self.status_cache
             self.status_cache = {}
             self._publish_status_update(payload, self.last_status_time)
+        self.last_status_time = 0
 
     def _on_message(self,
                     client: str | paho_mqtt.Client,
@@ -522,6 +523,7 @@ class MQTTClient(APITransport):
                     sub_fut.add_done_callback(
                         BrokerAckLogger(topics, "subscribe"))
                     self.pending_acks[msg_id] = sub_fut
+            self._send_initial_status()
             self.connect_evt.set()
             self.server.send_event("mqtt:connected")
         else:
@@ -808,6 +810,7 @@ class MQTTClient(APITransport):
                 self.timestamp_deque.append(ts)
 
     def send_status(self, status: Dict[str, Any], eventtime: float) -> None:
+        self.last_status_time = eventtime
         if not status or not self.is_connected():
             return
         if not self.status_interval:
@@ -815,7 +818,6 @@ class MQTTClient(APITransport):
         else:
             for key, val in status.items():
                 self.status_cache.setdefault(key, {}).update(val)
-            self.last_status_time = eventtime
 
     def _handle_timed_status_update(self, eventtime: float) -> float:
         if self.status_cache:
@@ -838,6 +840,27 @@ class MQTTClient(APITransport):
             payload = {'eventtime': eventtime, 'status': status}
             self.publish_topic(self.klipper_status_topic, payload)
 
+    def _send_initial_status(self) -> None:
+        if not self.status_objs or not self.last_status_time:
+            return
+        kconn: KlippyConnection = self.server.lookup_component("klippy_connection")
+        if not kconn.is_connected():
+            return
+        all_status = kconn.get_subscription_cache()
+        initial_status: Dict[str, Dict[str, Any]] = {}
+        for obj_name, fields in self.status_objs.items():
+            status = all_status.get(obj_name, None)
+            if not status:
+                continue
+            if fields is None:
+                initial_status[obj_name] = dict(status)
+            else:
+                objs = {key: status[key] for key in fields if key in status}
+                if objs:
+                    initial_status[obj_name] = objs
+        if initial_status:
+            logging.debug("Sending initial Klipper status after connection to broker.")
+            self._publish_status_update(initial_status, self.last_status_time)
 
     def get_instance_name(self) -> str:
         return self.instance_name
