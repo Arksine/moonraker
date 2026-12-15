@@ -2558,6 +2558,7 @@ class MetadataStorage:
                 list(self.pending_requests.items())[0]
             if self._has_valid_data(fname, path_info):
                 mevt.set()
+                self.pending_requests.pop(fname, None)
                 continue
             ufp_path: Optional[str] = path_info.get('ufp_path', None)
             retries = 3
