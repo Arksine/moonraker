@@ -116,7 +116,7 @@ def _load_release_info_json(dist_info: Distribution) -> Optional[Dict[str, Any]]
     for dist_file in files:
         if dist_file.parts[0] in ["..", "/"]:
             continue
-        if dist_file.name == "release_info":
+        if dist_file.name == "release_info":  # type: ignore
             pkg = dist_file.parts[0]
             logging.info(f"Package {pkg}: Detected release_info json file")
             try:

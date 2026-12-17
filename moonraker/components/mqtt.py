@@ -197,7 +197,10 @@ class ExtPahoClient(paho_mqtt.Client):
         self._out_packet.clear()
 
         with self._msgtime_mutex:
-            self._last_msg_in = paho_mqtt.time_func()
+            if PAHO_MQTT_VERSION >= (2, 2, 0):
+                self._last_bytes_received = paho_mqtt.time_func()
+            else:
+                self._last_msg_in = paho_mqtt.time_func()
             self._last_msg_out = paho_mqtt.time_func()
 
         # Put messages in progress in a valid state.

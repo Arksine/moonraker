@@ -930,6 +930,18 @@ class FileRequestHandler(AuthorizedFileHandler):
     def _get_cached_version(cls, abs_path: str) -> Optional[str]:
         return None
 
+    @staticmethod
+    def _resolve_symlink_target(
+        absolute_path: str,
+        allowed_symlink_directories: list[str],
+        path_message: str,
+    ) -> str:
+        # Override _resolve_symlink_target introduced in Tornado 6.5.9
+        # to disable the symbolic link checks. Moonraker users very likely
+        # have symbolic links in their "gcodes" and "config" roots, we don't
+        # to introduce a regression forcing them to eliminate said links.
+        return os.path.realpath(absolute_path)
+
 @tornado.web.stream_request_body
 class FileUploadHandler(AuthorizedRequestHandler):
     def initialize(self,
