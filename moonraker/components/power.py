@@ -1583,7 +1583,7 @@ HUB_STATE_PATTERN = r"""
     (?:\s(?P<bits>[0-9a-f]{4}))
     (?:\s(?P<pstate>power|off))
     (?P<flags>(?:\s[0-9a-z.]+)+)?
-    (?:\s\[(?P<desc>.+)\])?
+    (?:\s\[(?P<desc>.*)\])?
 """
 
 class UHubCtl(PowerDevice):
