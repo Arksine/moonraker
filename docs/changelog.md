@@ -9,16 +9,49 @@ The format is based on [Keep a Changelog].
 ### Changed
 - **authorization**: Revert API Key checking to previous behavior.  When
   API key authentication is disabled fall back to trusted user authentication.
+- **build**: Drop support for Python 3.10 from the package build.
+- **build**: Add support for Python 3.15 to the package build.
+- **build**: Bump tornado to version 6.6.2
+- **build**: Bump pillow to version 13.0.0
+- **build**: Bump paho-mqtt to version 2.2.0
+- **build**: Bump zeroconf to version 1.151.1
+- **build**: Bump dbus-fast to version 5.2.0
+- **build**: Bump apprise to version 2.4.0
+- **build**: Bump python-periphery to version 2.5.0
+- **build**: Bump importlib-metadata to version 10.2.0
 
 ### Added
 - **metadata**: Added support for parsed result validation.
 - **metadata**: Extended PrusaSlicer object height parsing to include newer
   Z values reported in PrusaSlicer and its variants.  Added support for
   Orcaslicer's "max_z_height" metadata field.
+- **authorization**:  Added default Host header validation for trusted clients.
+  Same origin hosts must match localhost, fall within a reserved private top
+  level domain (`.internal` or `.local`), match a trusted client entry, or match an
+  entry in `cors_domains`.
+- **authorization**:  Introduced the `allowed_hosts` option for strict Host
+  header checking.  When specified the host header MUST match an entry specified
+  in `allowed_hosts`, regardless of the authentication method.  This allows
+  administrators to enable host checking without enabling CORS and extend checks
+  beyond trusted client authentication.
 
 ### Fixed
 - **spoolman**:  Fix last position tracking bug when Klippy restarts.
 - **metadata**:  Fix PrusaSlicer filament weight parsing for older versions.
+- **application**:  All cross origin HTTP requests that do not pass CORS checks
+  now return a 403.
+- **application**: Perform strict url validation for the /server/redirect endpoint.
+- **authorization**:  Expired JWTs now return 401 errors for all endpoints
+  except `/access/refresh_jwt`.
+- **authorization**:  Secure the `/server/jsonrpc` endpoint.  Access is now denied
+  for trusted clients that failed proxy authentication.
+- **file_manager**:  Fix bug that could allow uploads to folders outside of the
+  root folder.
+- **metadata**: Tighten the layer height regular expression for Ideamaker slicers.
+- **mqtt**: If Klipper subscriptions are configured publish the full Klipper status
+  on connection to the broker.
+- **proc_stats**: Fix VCIO throttle checks for Trixie based RPi OS.
+- **power**:  Fix uhubctl regex for responses with empty device descriptions.
 
 ## [0.11.0] - 2026-08-25
 

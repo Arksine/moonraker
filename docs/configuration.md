@@ -505,6 +505,16 @@ cors_domains:
 #   When CORS is enabled by adding an entry to this option, all origins
 #   matching the "trusted_clients" option will have CORS headers set as
 #   well.  If this option is not specified then CORS is disabled.
+allowed_hosts:
+  klipper-printer.local
+  voron-printer.lan:7125
+#   Enables strict Host header checking.  When enabled all http requests
+#   must provide a Host header and the value of that header must match
+#   an entry in "allowed_hosts".  The format of this option mirrors
+#   "cors_domains", however Host headers do not include the scheme
+#   (ie: http, https).  When this option is not specified strict Host
+#   header checking is disabled and Moonraker falls back to default Host
+#   header checking (see the note below).
 force_logins: False
 #   When set to True a user login is required for authorization if at least
 #   one user has been created, overriding the "trusted_clients" configuration.
@@ -522,6 +532,17 @@ authenticate a request against a domain name Moonraker must perform a DNS
 lookup. If the DNS service is not available then authentication will fail
 and an error will be returned.  In addition, DNS lookups will introduce delay
 in the response.
+///
+
+///  Note
+When "allowed_hosts" is not specified Moonraker falls back to default Host
+header checking.  In this mode the Host header is not required by Moonraker
+and is only checked for "same origin" requests made by `trusted_clients`.
+The check passes if the Host domain matches one of the following:
+- localhost, 127.0.0.1 or [::1]
+- has a top level domain of `.internal` or `.local`.
+- an entry in `cors_domains`
+- an IP address or domain name in `trusted_clients`.
 ///
 
 ## Optional Components
