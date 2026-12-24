@@ -53,6 +53,12 @@ The format is based on [Keep a Changelog].
 - **proc_stats**: Fix VCIO throttle checks for Trixie based RPi OS.
 - **power**:  Fix uhubctl regex for responses with empty device descriptions.
 
+### Fixed
+- **update_manager**: Update, recovery and rollback requests are now refused
+  while a print is paused, not only while it is printing.  The deprecated
+  `/machine/update/full` endpoint now refuses while a print is in progress
+  or paused; previously it performed no print state check.
+
 ## [0.11.0] - 2026-08-25
 
 ### Changed
