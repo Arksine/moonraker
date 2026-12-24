@@ -53,6 +53,12 @@ The format is based on [Keep a Changelog].
 - **proc_stats**: Fix VCIO throttle checks for Trixie based RPi OS.
 - **power**:  Fix uhubctl regex for responses with empty device descriptions.
 
+### Fixed
+- **update_manager**: Releases for `web` and `zip` types are extracted to a
+  staging directory before the existing installation is replaced.  A corrupt
+  or truncated archive no longer removes the installation, and files listed
+  in `persistent_files` are no longer lost when an update fails.
+
 ## [0.11.0] - 2026-08-25
 
 ### Changed
