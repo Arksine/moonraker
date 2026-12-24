@@ -53,6 +53,11 @@ The format is based on [Keep a Changelog].
 - **proc_stats**: Fix VCIO throttle checks for Trixie based RPi OS.
 - **power**:  Fix uhubctl regex for responses with empty device descriptions.
 
+### Fixed
+- **update_manager**: A `git_repo` recovery now persists the rollback state it
+  resets.  Previously the previous rollback target was restored at the next
+  restart, so a later rollback could reset to a commit recovered away from.
+
 ## [0.11.0] - 2026-08-25
 
 ### Changed
