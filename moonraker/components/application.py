@@ -483,6 +483,10 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
         return True
 
     @property
+    def need_cors(self) -> bool:
+        return True
+
+    @property
     def conn_info(self) -> ConnInfo:
         return self._conn_info
 
@@ -514,7 +518,7 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
 
     async def prepare(self) -> None:
         auth: Authorization = self.server.lookup_component('authorization')
-        if not self._conn_info.is_same_origin:
+        if not self._conn_info.is_same_origin and self.need_cors:
             self.cors_enabled = await auth.check_cors(self._conn_info.origin)
             if self.cors_enabled:
                 self._set_cors_headers()
@@ -590,15 +594,21 @@ class AuthorizedFileHandler(tornado.web.StaticFileHandler, AuthorizedRequestHand
             # Standard super() doesn't reach the AuthorizedRequestHandler,
             # force the call
             super(tornado.web.StaticFileHandler, self).initialize()
+        self._sec_enabled = True
+        if self.request.method == "GET":
+            ext = os.path.splitext(self.request.path)[-1].lower()
+            if ext in AUTHORIZED_EXTS:
+                # Allow image requests to pass authentication and
+                # cross-origin checks
+                self._sec_enabled = False
 
     @property
     def need_auth(self) -> bool:
-        if self.request.method != "GET":
-            return True
-        ext = os.path.splitext(self.request.path)[-1].lower()
-        if ext in AUTHORIZED_EXTS:
-            return False
-        return True
+        return self._sec_enabled
+
+    @property
+    def need_cors(self) -> bool:
+        return self._sec_enabled
 
 class DynamicRequestHandler(AuthorizedRequestHandler):
     def initialize(

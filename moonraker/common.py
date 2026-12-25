@@ -248,8 +248,11 @@ class ConnInfo:
             return True
         else:
             # Sec-Fetch-Site == cross-site or same-site
-            # The Origin header MUST be provided, in this instance
-            # we return False if it is not
+            # The Origin header MUST be provided to pass the
+            # check. Note some cross-site and same-site
+            # requests, such as image requests, do not include
+            # an origin.  Those must must be considered by
+            # the caller.
             return self._compare_origin_to_host(default=False)
 
     def host_to_url(self) -> str:
