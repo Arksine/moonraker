@@ -239,21 +239,16 @@ class ConnInfo:
         if self.sec_fetch_site is None:
             # Sec-Fetch-Site header not provided.  This request
             # comes from an older browser or a non-browser application.
-            # Compare origin with host and return True if the Origin
-            # header is omitted.
+            # Fall back to direct comparison of origin and host headers.
+            # When no origin is provided assume that this is a same-origin
+            # request
             return self._compare_origin_to_host()
-        elif self.sec_fetch_site in ("same-origin", "none"):
-            # Header indicates that the origin is the same or the
-            # request comes from direct navigation
-            return True
         else:
-            # Sec-Fetch-Site == cross-site or same-site
-            # The Origin header MUST be provided to pass the
-            # check. Note some cross-site and same-site
-            # requests, such as image requests, do not include
-            # an origin.  Those must must be considered by
-            # the caller.
-            return self._compare_origin_to_host(default=False)
+            # Use the value of the Sec-Fetch-Site header to determine
+            # whether or not this is a same origin request.
+            # Sec-Fetch-Site == same-origin or none - Same Origin Request
+            # Sec-Fetch-Site == cross-site or same-site - Cross Origin Request
+            return self.sec_fetch_site in ("same-origin", "none")
 
     def host_to_url(self) -> str:
         if self.host is None:
