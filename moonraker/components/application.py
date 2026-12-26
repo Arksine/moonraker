@@ -974,14 +974,14 @@ class FileUploadHandler(AuthorizedRequestHandler):
         ret = super().prepare()
         if ret is not None:
             await ret
-        content_type: str = self.request.headers.get("Content-Type", "")
-        logging.info(
-            f"Upload Request Received from {self._conn_info.address}\n"
-            f"Content-Type: {content_type}"
-        )
-        fm: FileManager = self.server.lookup_component("file_manager")
-        fm.check_write_enabled()
         if self.request.method == "POST":
+            content_type: str = self.request.headers.get("Content-Type", "")
+            logging.info(
+                f"Upload Request Received from {self._conn_info.address}\n"
+                f"Content-Type: {content_type}"
+            )
+            fm: FileManager = self.server.lookup_component("file_manager")
+            fm.check_write_enabled()
             assert isinstance(self.request.connection, HTTP1Connection)
             self.request.connection.set_max_body_size(self.max_upload_size)
             tmpname = self.file_manager.gen_temp_upload_path()
