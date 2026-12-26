@@ -600,14 +600,19 @@ class AuthorizedFileHandler(tornado.web.StaticFileHandler, AuthorizedRequestHand
         if self.request.method == "GET":
             ext = os.path.splitext(self.request.path)[-1].lower()
             if ext in AUTHORIZED_EXTS:
-                # Allow image requests to pass authentication and
-                # cross-origin checks
+                # Allow image requests to pass authentication
                 return False
         return True
 
     @property
     def need_cors(self) -> bool:
-        return self.request.method != "GET"
+        # GET and HEAD requests without an Origin header can
+        # always proceed without an origin header
+        return not (
+            self.request.method in ("GET","HEAD") and
+            self.conn_info.origin is None
+        )
+
 
 class DynamicRequestHandler(AuthorizedRequestHandler):
     def initialize(
