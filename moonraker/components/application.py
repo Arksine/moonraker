@@ -609,7 +609,7 @@ class AuthorizedFileHandler(tornado.web.StaticFileHandler, AuthorizedRequestHand
         # GET and HEAD requests without an Origin header can
         # always proceed without an origin header
         return not (
-            self.request.method in ("GET","HEAD") and
+            self.request.method in ("GET", "HEAD") and
             self.conn_info.origin is None
         )
 
