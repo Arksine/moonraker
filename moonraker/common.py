@@ -194,29 +194,27 @@ class ConnInfo:
         if not isinstance(value, ConnInfo):
             return False
         # Browsers don't send the Origin header for same-origin
-        # GET and HEAD requests.  These connections need to be
-        # equivalent for trusted client matching to work.  The
-        # origin should be compared for cross-origin requests.
-        # The Sec-Fetch-Site header is never compared as it isn't
-        # consistently sent on Chromium based browsers.
+        # GET and HEAD requests, nor does it send it for cross
+        # origin requests not made in cors mode.  These connections
+        # need to be equivalent for trusted client matching to work,
+        # so we don't compare the Sec-Fetch-Site headers.  The origin
+        # headers are compared only if both are supplied
         return (
             self.address == value.address and
             self.proxy_addr == value.proxy_addr and
-            (self.is_same_origin or self.origin == value.origin) and
             self.protocol == value.protocol and
-            self.host == value.host
+            self.host == value.host and
+            (
+                self.origin is None or value.origin is None
+                or self.origin == value.origin
+            )
         )
 
     def __hash__(self) -> int:
-        # Same situation as __eq__(), the hash should omit the
-        # origin for same origin requests and always omit
-        # sec_fetch_site
-        if self.is_same_origin:
-            return hash((
-                self.address, self.proxy_addr, self.protocol, self.host
-            ))
+        # Similar situation as __eq__(), the hash omits the Origin
+        # and Sec-Fetch-Site headers
         return hash((
-            self.address, self.proxy_addr, self.origin, self.protocol, self.host
+            self.address, self.proxy_addr, self.protocol, self.host
         ))
 
     def __str__(self) -> str:
