@@ -46,7 +46,16 @@ if TYPE_CHECKING:
 RESERVED_ENDPOINTS = [
     "list_endpoints",
     "gcode/subscribe_output",
-    "register_remote_method",
+    "register_remote_method"
+]
+
+# These endpoints may be registered as GET requests.  All others are POST only.
+READ_ONLY_ENDPOINTS = [
+    "info",
+    "objects/list",
+    "objects/query",
+    "gcode/help",
+    "query_endstops/status"
 ]
 
 # Items to exclude from the subscription cache.  They never change and can be
@@ -391,9 +400,12 @@ class KlippyConnection:
         endpoints = result.get('endpoints', [])
         for ep in endpoints:
             if ep not in RESERVED_ENDPOINTS:
+                req_type = (
+                    RequestType.GET | RequestType.POST
+                    if ep in READ_ONLY_ENDPOINTS else RequestType.POST
+                )
                 self.server.register_endpoint(
-                    ep, RequestType.GET | RequestType.POST, self.request,
-                    is_remote=True
+                    ep, req_type, self.request, is_remote=True
                 )
 
     async def _request_initial_subscriptions(self) -> None:
@@ -538,7 +550,7 @@ class KlippyConnection:
         # This is a response to a request, process
         req_id = cmd.get('id', None)
         request: Optional[KlippyRequest]
-        request = self.pending_requests.pop(req_id, None)
+        request = self.pending_requests.pop(req_id, None)  # type: ignore
         if request is None:
             logging.info(
                 f"No request matching request ID: {req_id}, "

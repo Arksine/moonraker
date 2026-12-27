@@ -382,10 +382,6 @@ class APIDefinition:
                 )
         rpc_methods: List[str] = []
         if is_remote:
-            # Request Types have no meaning for remote requests.  Therefore
-            # both GET and POST http requests are accepted.  JRPC requests do
-            # not need an associated RequestType, so the unknown value is used.
-            request_types = RequestType.GET | RequestType.POST
             rpc_methods.append(http_path[1:].replace('/', '.'))
         elif transports != TransportType.HTTP:
             name_parts = http_path[1:].split('/')
