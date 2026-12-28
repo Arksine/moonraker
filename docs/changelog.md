@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog].
 - **build**: Bump apprise to version 2.4.0
 - **build**: Bump python-periphery to version 2.5.0
 - **build**: Bump importlib-metadata to version 10.2.0
+- **klippy_connection**: Endpoints proxied to Klipper now default to
+  POST http requests.  An internal list of known read only endpoints
+  corresponding to Moonraker's documentation may continue to use GET or
+  POST requests.
 
 ### Added
 - **metadata**: Added support for parsed result validation.
@@ -45,8 +49,11 @@ The format is based on [Keep a Changelog].
   except `/access/refresh_jwt`.
 - **authorization**:  Secure the `/server/jsonrpc` endpoint.  Access is now denied
   for trusted clients that failed proxy authentication.
+- **authorization**: Make sure origin and host domain comparisons are not case
+  sensitive.
 - **file_manager**:  Fix bug that could allow uploads to folders outside of the
   root folder.
+- **file_manager**: Fix Metadata processing bug that could result in an infinite loop.
 - **metadata**: Tighten the layer height regular expression for Ideamaker slicers.
 - **mqtt**: If Klipper subscriptions are configured publish the full Klipper status
   on connection to the broker.
