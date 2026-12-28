@@ -15,7 +15,7 @@ import time
 import urllib.parse
 from enum import Enum, Flag, auto
 from abc import ABCMeta, abstractmethod
-from .utils import Sentinel, parse_ip_address
+from .utils import Sentinel, parse_ip_address, get_item_lowercase
 from .utils import json_wrapper as jsonw
 from .utils.exceptions import ServerError, AgentError
 
@@ -287,8 +287,8 @@ class ConnInfo:
                 proxy_ip = remote_ip
                 remote_ip = x_ip_addr
         proto = request.protocol
-        origin = request.headers.get("Origin")
-        host = request.headers.get("Host")
+        origin = get_item_lowercase(request.headers, "Origin")
+        host = get_item_lowercase(request.headers, "Host")
         sec_fetch_site = request.headers.get("Sec-Fetch-Site")
         return cls(remote_ip, proxy_ip, proto, origin, host, sec_fetch_site)
 

@@ -914,7 +914,7 @@ class Authorization:
             # addresses, the machine's host name with a reserved private TLD,
             # and all bound IP addresses excluding link local addresses
             domains: list[str] = [
-                rf"{socket.gethostname()}(?:\.(?:internal|local))?",
+                rf"{socket.gethostname().lower()}(?:\.(?:internal|local))?",
                 "localhost", "127.0.0.1", "[::1]"
             ]
             machine: Machine = self.server.lookup_component("machine")
@@ -1029,9 +1029,9 @@ class Authorization:
 
     def _try_match_site(self, site: str, patterns: List[str]) -> bool:
         for pattern in patterns:
-            match = re.match(pattern, site)
+            match = re.match(pattern, site, re.IGNORECASE)
             if match is not None:
-                if match.group() == site:
+                if match.group().lower() == site.lower():
                     logging.debug(
                         f"Site pattern matched.  Site: {site} Pattern: {pattern}"
                     )

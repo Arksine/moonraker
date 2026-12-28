@@ -33,7 +33,8 @@ from typing import (
     Any,
     Tuple,
     Dict,
-    Union
+    Union,
+    Mapping
 )
 
 if TYPE_CHECKING:
@@ -276,4 +277,10 @@ def parse_ip_address(address: str | None) -> IPAddress | None:
             return ipaddress.ip_address(address)
         except ValueError:
             logging.debug(f"Failed to Parse IP Address {address}", exc_info=True)
+    return None
+
+def get_item_lowercase(collection: Mapping[str, str], key: str) -> str | None:
+    val = collection.get(key, None)
+    if val is not None:
+        return val.lower()
     return None
