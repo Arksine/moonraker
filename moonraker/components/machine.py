@@ -1221,12 +1221,13 @@ class SystemdDbusProvider(BaseProvider):
     async def reboot(self) -> None:
         if self.login_mgr is None:
             await super().reboot()
-        await self.login_mgr.call_reboot(False)  # type: ignore
+        else:
+            await self.login_mgr.call_reboot(False)  # type: ignore
 
     async def shutdown(self) -> None:
         if self.login_mgr is None:
             await super().shutdown()
-        if self.shutdown_action == "poweroff":
+        elif self.shutdown_action == "poweroff":
             await self.login_mgr.call_power_off(False)  # type: ignore
         else:
             await self.login_mgr.call_halt(False)  # type: ignore
