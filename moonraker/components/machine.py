@@ -776,8 +776,8 @@ class Machine:
             ("2001:db8::1234", 1, socket.AF_INET6),
         ]
         for (addr, port, fam) in addr_info:
-            s = socket.socket(fam, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
             try:
+                s = socket.socket(fam, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
                 if addr == "<broadcast>":
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 s.connect((addr, port))
