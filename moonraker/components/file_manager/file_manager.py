@@ -10,6 +10,7 @@ import sys
 import pathlib
 import shutil
 import logging
+import heapq
 import tempfile
 import asyncio
 import zipfile
@@ -17,7 +18,7 @@ import time
 import math
 import shlex
 import contextlib
-from copy import deepcopy
+from copy import copy, deepcopy
 from inotify_simple import INotify
 from inotify_simple import flags as iFlags
 from ...utils import source_info
@@ -34,6 +35,7 @@ from typing import (
     Dict,
     List,
     Set,
+    Iterator,
     Coroutine,
     Awaitable,
     Callable,
@@ -54,6 +56,7 @@ if TYPE_CHECKING:
     from ..database import MoonrakerDatabase as DBComp
     from ..shell_command import ShellCommandFactory as SCMDComp
     StrOrPath = Union[str, pathlib.Path]
+    FileEntry = Tuple[str, str, float]
     _T = TypeVar("_T")
 
 VALID_GCODE_EXTS = ['.gcode', '.g', '.gco', '.ufp', '.nc']
@@ -419,8 +422,27 @@ class FileManager:
                                        web_request: WebRequest
                                        ) -> List[Dict[str, Any]]:
         root = web_request.get_str('root', "gcodes")
-        flist = self.get_file_list(root, list_format=True)
-        return cast(List[Dict[str, Any]], flist)
+        args = web_request.get_args()
+        if args.keys().isdisjoint(("sort", "order", "limit")):
+            flist = self.get_file_list(root, list_format=True)
+            return cast(List[Dict[str, Any]], flist)
+        sort = web_request.get_str("sort", "path")
+        order = web_request.get_str("order", "asc").lower()
+        if sort not in ("path", "modified") or order not in ("asc", "desc"):
+            raise self.server.error("Invalid file sort or order", 400)
+        if "limit" in args and type(args["limit"]) not in (str, int):
+            raise self.server.error("Expected a positive integer for limit", 400)
+        limit = web_request.get_int("limit", None)
+        if limit is not None and limit < 1:
+            raise self.server.error("Expected a positive integer for limit", 400)
+        # Root registration and permissions may change on Klippy reconnect.
+        reader = copy(self)
+        reader.file_paths = self.file_paths.copy()
+        reader.reserved_paths = self.reserved_paths.copy()
+        reader.full_access_roots = self.full_access_roots.copy()
+        return await self.event_loop.run_in_thread(
+            reader._select_files, root, sort, order, limit
+        )
 
     async def _handle_metadata_request(self,
                                        web_request: WebRequest
@@ -980,12 +1002,7 @@ class FileManager:
             raise self.server.error("Unable to save file", 500)
         return finfo
 
-    def get_file_list(self,
-                      root: str,
-                      list_format: bool = False
-                      ) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
-        # Use os.walk find files in sd path and subdirs
-        filelist: Dict[str, Any] = {}
+    def _iter_files(self, root: str) -> Iterator[FileEntry]:
         path = self.file_paths.get(root, None)
         if path is None or not os.path.isdir(path):
             msg = f"Failed to build file list, invalid path: {root}: {path}"
@@ -1000,9 +1017,10 @@ class FileManager:
             # prevents infinite recursion "followlinks" is set to True
             for dname in dir_names:
                 full_path = os.path.join(dir_path, dname)
-                if not os.path.exists(full_path):
+                try:
+                    st = os.stat(full_path)
+                except (OSError, ValueError):
                     continue
-                st = os.stat(full_path)
                 key = (st.st_dev, st.st_ino)
                 if key not in visited_dirs:
                     visited_dirs.add(key)
@@ -1014,11 +1032,54 @@ class FileManager:
                 if root == 'gcodes' and ext not in VALID_GCODE_EXTS:
                     continue
                 full_path = os.path.join(dir_path, name)
-                if not os.path.exists(full_path):
+                # Keep the mtime from the stat previously used by exists().
+                try:
+                    modified = os.stat(full_path).st_mtime
+                except (OSError, ValueError):
                     continue
-                fname = full_path[len(path) + 1:]
-                finfo = self.get_path_info(full_path, root)
-                filelist[fname] = finfo
+                yield full_path[len(path) + 1:], full_path, modified
+
+    def _select_files(
+        self, root: str, sort: str, order: str, limit: Optional[int]
+    ) -> List[Dict[str, Any]]:
+        def modified_key(name: str, stamp: float) -> Tuple[float, str, str]:
+            return (-stamp if order == "desc" else stamp, name.lower(), name)
+
+        def sort_key(entry: FileEntry) -> Union[str, Tuple[float, str, str]]:
+            name, _, modified = entry
+            if sort == "modified":
+                return modified_key(name, modified)
+            return name.lower()
+
+        entries = self._iter_files(root)
+        reverse = sort == "path" and order == "desc"
+        if limit is None:
+            selected = sorted(entries, key=sort_key, reverse=reverse)
+        else:
+            select = heapq.nlargest if reverse else heapq.nsmallest
+            selected = select(limit, entries, key=sort_key)
+        # Resolve paths and calculate permissions only for the selected files.
+        result: List[Dict[str, Any]] = []
+        changed = False
+        for name, path, modified in selected:
+            try:
+                info = self.get_path_info(path, root)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            changed |= info["modified"] != modified
+            result.append({"path": name, **info})
+        if sort == "modified" and changed:
+            result.sort(key=lambda f: modified_key(f["path"], f["modified"]))
+        return result
+
+    def get_file_list(self,
+                      root: str,
+                      list_format: bool = False
+                      ) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
+        filelist = {
+            name: self.get_path_info(full_path, root)
+            for name, full_path, _ in self._iter_files(root)
+        }
         if list_format:
             flist: List[Dict[str, Any]] = []
             for fname in sorted(filelist, key=str.lower):
