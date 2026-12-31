@@ -56,16 +56,33 @@ GET /server/files/list?root=config
 
 /// api-parameters
     open: True
-| Name   |  Type  | Default  | Description                                   |
-| ------ | :----: | -------- | --------------------------------------------- |
-| `root` | string | `gcodes` | The name of the `root` from which a file list |
-|        |        |          | should be returned.                           |^
+| Name    |  Type  | Default  | Description                                  |
+| ------- | :----: | -------- | -------------------------------------------- |
+| `root`  | string | `gcodes` | The root to list, including subdirectories.   |
+| `sort`  | string | `path`   | Sort by relative `path` or `modified` time.   |
+| `order` | string | `asc`    | Ascending (`asc`) or descending (`desc`).     |
+| `limit` |  int   | all      | A positive integer limiting the result count. |
 
 //// Note
 The `gcodes` root will only return files with valid gcode file extensions.
 ////
 ///
 
+
+By default, files are sorted by case-insensitive relative path. When sorting
+by modification time, equal timestamps are ordered by ascending path, ignoring
+case first and using the original spelling to break ties.
+
+For example, to return the nine most recently modified G-code files:
+
+```http
+GET /server/files/list?root=gcodes&sort=modified&order=desc&limit=9
+```
+
+The same parameters apply to `server.files.list`. The limit applies after
+filtering and sorting across the entire root. Moonraker still scans the root,
+but only resolves permissions for the selected files. The scan is not atomic.
+A file removed during the scan may leave fewer results than requested.
 
 /// collapse-code
 ```{.json .apiresponse title="Example Response"}
